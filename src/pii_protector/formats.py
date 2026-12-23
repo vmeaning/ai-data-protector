@@ -1,4 +1,4 @@
-"""Обработка поддерживаемых форматов документов: txt, md, csv, json, docx, xlsx, pdf.
+"""Обработка поддерживаемых форматов документов: txt, md, csv, json, docx, xlsx, pdf, изображения (OCR).
 
 Каждый обработчик извлекает текстовые сегменты документа, передаёт их одним батчем
 в функцию преобразования `transform(list[str]) -> list[str]` (чтобы все ID псевдонимов
@@ -16,6 +16,9 @@ from pathlib import Path
 from typing import Any, Callable
 
 from lxml import etree
+
+from .mapping import IMAGE_EXTENSIONS
+from .ocr import OcrEngine, OcrUnavailableError, RapidOcrEngine, iter_image_pages, iter_rendered_pdf_pages
 
 BatchTransform = Callable[[list[str]], list[str]]
 
@@ -603,9 +606,12 @@ def process_pdf(
     data: bytes,
     transform: BatchTransform,
     *,
+    ocr_engine: OcrEngine | None = None,
+    status_cb: Callable[[str], None] | None = None,
     warnings: list[str] | None = None,
+    meta: dict[str, Any] | None = None,
 ) -> bytes:
-    """Извлекает текст и таблицы из незащищённого PDF, обезличивает их и собирает Markdown."""
+    """Извлекает текст и таблицы из незащищённого PDF (с OCR для сканов) и собирает Markdown."""
     try:
         import pdfplumber
         from pdfminer.pdfdocument import PDFEncryptionError, PDFPasswordIncorrect
@@ -622,7 +628,7 @@ def process_pdf(
     except (PDFPasswordIncorrect, PDFEncryptionError) as exc:
         raise FormatError(
             "PDF защищён паролем или шифрованием. "
-            "Поддерживаются только незащищённые PDF с текстовым слоем."
+            "Поддерживаются только незащищённые PDF."
         ) from exc
     except (PDFSyntaxError, PSEOF, ValueError, TypeError) as exc:
         raise FormatError("Файл повреждён или не является корректным PDF-документом.") from exc
@@ -630,7 +636,7 @@ def process_pdf(
         if "password" in str(exc).lower() or "encrypt" in str(exc).lower():
             raise FormatError(
                 "PDF защищён паролем или шифрованием. "
-                "Поддерживаются только незащищённые PDF с текстовым слоем."
+                "Поддерживаются только незащищённые PDF."
             ) from exc
         raise FormatError(f"Не удалось открыть PDF-документ: {exc}") from exc
 
@@ -638,7 +644,7 @@ def process_pdf(
         if not getattr(pdf.doc, "is_extractable", True):
             raise FormatError(
                 "PDF защищён от извлечения текста. "
-                "Поддерживаются только незащищённые PDF с текстовым слоем."
+                "Поддерживаются только незащищённые PDF."
             )
 
         total_pages = len(pdf.pages)
@@ -647,46 +653,131 @@ def process_pdf(
 
         pages_blocks: list[list[tuple[str, Any]]] = []
         empty_pages: list[int] = []
-        segments: list[str] = []
+        text_layer_pages: set[int] = set()
 
         for page_idx, page in enumerate(pdf.pages, start=1):
             blocks = _extract_pdf_page_blocks(page)
-            page_has_text = False
-            for kind, payload in blocks:
-                if kind == "text":
-                    segments.append(payload)
-                    page_has_text = True
-                elif kind == "table":
-                    for row in payload:
-                        for cell in row:
-                            if cell:
-                                segments.append(cell)
-                                page_has_text = True
-            if not page_has_text:
+            page_has_text = any(
+                (kind == "text" and bool(payload))
+                or (kind == "table" and any(cell for row in payload for cell in row))
+                for kind, payload in blocks
+            )
+            if page_has_text:
+                text_layer_pages.add(page_idx)
+            else:
                 empty_pages.append(page_idx)
             pages_blocks.append(blocks)
 
+    # Если есть страницы без текстового слоя (чистый скан или смешанный PDF) — пробуем OCR
+    ocr_pages: set[int] = set()
+    still_empty_pages: list[int] = []
+    ocr_unavailable_msg: str | None = None
+
+    if empty_pages:
+        engine = ocr_engine if ocr_engine is not None else RapidOcrEngine()
+        processed_ocr_pages: set[int] = set()
+        try:
+            if status_cb is not None:
+                status_cb(f"Подготовка страниц к распознаванию (OCR: {len(empty_pages)} стр.)…")
+            for idx_in_batch, (page_idx, img) in enumerate(
+                iter_rendered_pdf_pages(data, empty_pages), start=1
+            ):
+                processed_ocr_pages.add(page_idx)
+                if status_cb is not None:
+                    status_cb(
+                        f"Распознавание страницы {page_idx} из {total_pages} "
+                        f"(OCR {idx_in_batch}/{len(empty_pages)})…"
+                    )
+                try:
+                    raw_ocr = engine.recognize_image(img)
+                finally:
+                    if hasattr(img, "close"):
+                        img.close()
+                ocr_paras = _normalize_pdf_text(raw_ocr)
+                if ocr_paras:
+                    pages_blocks[page_idx - 1] = [("text", p) for p in ocr_paras]
+                    ocr_pages.add(page_idx)
+                else:
+                    still_empty_pages.append(page_idx)
+            for page_idx in empty_pages:
+                if page_idx not in processed_ocr_pages:
+                    still_empty_pages.append(page_idx)
+        except OcrUnavailableError as exc:
+            ocr_unavailable_msg = str(exc)
+            still_empty_pages = [p for p in empty_pages if p not in ocr_pages]
+        except ValueError as exc:
+            ocr_unavailable_msg = str(exc)
+            still_empty_pages = [p for p in empty_pages if p not in ocr_pages]
+
+    # Собираем все сегменты документа в единый батч для согласованных ID тегов <PII .../>
+    segments: list[str] = []
+    for blocks in pages_blocks:
+        for kind, payload in blocks:
+            if kind == "text":
+                segments.append(payload)
+            elif kind == "table":
+                for row in payload:
+                    for cell in row:
+                        if cell:
+                            segments.append(cell)
+
     if not segments:
+        if ocr_unavailable_msg:
+            raise FormatError(
+                "В PDF не найден текстовый слой — похоже, это скан. "
+                f"{ocr_unavailable_msg}"
+            )
         raise FormatError(
-            "В PDF не найден текстовый слой — похоже, это скан. "
-            "Поддерживаются только текстовые PDF; распознавание сканов (OCR) планируется в следующей версии."
+            "В PDF не найден текстовый слой и не удалось распознать текст на страницах (OCR)."
         )
+
+    if ocr_pages and meta is not None:
+        meta["ocr_used"] = True
+
+    if ocr_pages and status_cb is not None:
+        status_cb("Поиск и обезличивание ПДн…")
 
     transformed = transform(segments)
     if len(transformed) != len(segments):
         raise FormatError("Внутренняя ошибка: число текстовых фрагментов PDF после обработки не совпало.")
 
     it = iter(transformed)
-    md_parts: list[str] = [
-        f"> **Примечание:** исходный документ был в формате **PDF** ({total_pages} стр., извлечён текстовый слой).\n"
-        "> Персональные данные заменены на теги `<PII ... />` с помощью AI Data Protector."
-    ]
+    is_pure_scan = bool(ocr_pages) and not text_layer_pages
+    is_mixed_ocr = bool(ocr_pages) and bool(text_layer_pages)
+
+    if is_pure_scan:
+        header_note = (
+            f"> **Примечание:** исходный документ был отсканированным PDF ({total_pages} стр.), "
+            "текст получен с помощью оптического распознавания (OCR) и может содержать незначительные опечатки распознавания.\n"
+            "> Персональные данные заменены на теги `<PII ... />` с помощью AI Data Protector."
+        )
+    elif is_mixed_ocr:
+        header_note = (
+            f"> **Примечание:** исходный документ был в формате **PDF** ({total_pages} стр., "
+            f"текстовый слой + распознавание OCR на {len(ocr_pages)} стр.; распознанные фрагменты могут содержать незначительные опечатки).\n"
+            "> Персональные данные заменены на теги `<PII ... />` с помощью AI Data Protector."
+        )
+    else:
+        header_note = (
+            f"> **Примечание:** исходный документ был в формате **PDF** ({total_pages} стр., извлечён текстовый слой).\n"
+            "> Персональные данные заменены на теги `<PII ... />` с помощью AI Data Protector."
+        )
+
+    md_parts: list[str] = [header_note]
+    still_empty_set = set(still_empty_pages)
 
     for page_idx, blocks in enumerate(pages_blocks, start=1):
         page_lines: list[str] = [f"## Страница {page_idx}"]
-        if page_idx in empty_pages:
-            page_lines.append("*(текстовый слой на странице отсутствует — возможно, скан или изображение)*")
+        if page_idx in still_empty_set:
+            if ocr_unavailable_msg:
+                page_lines.append(
+                    "*(текстовый слой на странице отсутствует — возможно, скан; OCR не установлен)*"
+                )
+            else:
+                page_lines.append("*(текст на странице не обнаружен)*")
         else:
+            if is_mixed_ocr and page_idx in ocr_pages:
+                page_lines.append("*(страница распознана через OCR)*")
             for kind, payload in blocks:
                 if kind == "text":
                     page_lines.append(next(it))
@@ -699,11 +790,108 @@ def process_pdf(
                         page_lines.append(md_tbl)
         md_parts.append("\n\n".join(page_lines))
 
+    if still_empty_pages and warnings is not None:
+        pages_str = ", ".join(str(p) for p in still_empty_pages)
+        if ocr_unavailable_msg:
+            warnings.append(
+                f"На стр. {pages_str} отсутствует текстовый слой, а OCR недоступен (запустите `python install.py`)."
+            )
+        else:
+            warnings.append(
+                f"На стр. {pages_str} не удалось обнаружить текст (возможно, пустые страницы или рисунки)."
+            )
+
+    return ("\n\n".join(md_parts) + "\n").encode("utf-8")
+
+
+# ------------------------------------------------------------------ images (OCR -> .md)
+def process_image(
+    data: bytes,
+    transform: BatchTransform,
+    *,
+    ocr_engine: OcrEngine | None = None,
+    status_cb: Callable[[str], None] | None = None,
+    warnings: list[str] | None = None,
+    meta: dict[str, Any] | None = None,
+) -> bytes:
+    """Распознаёт текст с изображения/скана (включая многостраничный TIFF) и собирает обезличенный Markdown."""
+    try:
+        pages = iter_image_pages(data)
+    except ValueError as exc:
+        raise FormatError(str(exc)) from exc
+
+    if not pages:
+        raise FormatError("Изображение не содержит кадров.")
+
+    engine = ocr_engine if ocr_engine is not None else RapidOcrEngine()
+    total_pages = len(pages)
+    pages_paragraphs: list[list[str]] = []
+    empty_pages: list[int] = []
+    segments: list[str] = []
+
+    try:
+        for page_idx, img in enumerate(pages, start=1):
+            if status_cb is not None:
+                if total_pages > 1:
+                    status_cb(f"Распознавание страницы {page_idx} из {total_pages} (OCR)…")
+                else:
+                    status_cb("Распознавание текста на изображении (OCR)…")
+            raw_text = engine.recognize_image(img)
+            paras = _normalize_pdf_text(raw_text)
+            if paras:
+                segments.extend(paras)
+            else:
+                empty_pages.append(page_idx)
+            pages_paragraphs.append(paras)
+    finally:
+        for img in pages:
+            if hasattr(img, "close"):
+                img.close()
+
+    if not segments:
+        raise FormatError(
+            "На изображении не удалось распознать текст. "
+            "Проверьте качество скана/фотографии и читаемость текста."
+        )
+
+    if meta is not None:
+        meta["ocr_used"] = True
+
+    if status_cb is not None:
+        status_cb("Поиск и обезличивание ПДн…")
+
+    transformed = transform(segments)
+    if len(transformed) != len(segments):
+        raise FormatError("Внутренняя ошибка: число текстовых фрагментов изображения после обработки не совпало.")
+
+    it = iter(transformed)
+    if total_pages == 1:
+        header_note = (
+            "> **Примечание:** исходный документ был отсканированным изображением, "
+            "текст получен с помощью оптического распознавания (OCR) и может содержать незначительные опечатки распознавания.\n"
+            "> Персональные данные заменены на теги `<PII ... />` с помощью AI Data Protector."
+        )
+        body = "\n\n".join(next(it) for _ in pages_paragraphs[0])
+        return f"{header_note}\n\n{body}\n".encode("utf-8")
+
+    header_note = (
+        f"> **Примечание:** исходный документ был отсканированным изображением ({total_pages} стр.), "
+        "текст получен с помощью оптического распознавания (OCR) и может содержать незначительные опечатки распознавания.\n"
+        "> Персональные данные заменены на теги `<PII ... />` с помощью AI Data Protector."
+    )
+    md_parts: list[str] = [header_note]
+    empty_set = set(empty_pages)
+    for page_idx, paras in enumerate(pages_paragraphs, start=1):
+        page_lines = [f"## Страница {page_idx}"]
+        if page_idx in empty_set:
+            page_lines.append("*(текст на странице не обнаружен)*")
+        else:
+            page_lines.extend(next(it) for _ in paras)
+        md_parts.append("\n\n".join(page_lines))
+
     if empty_pages and warnings is not None:
         pages_str = ", ".join(str(p) for p in empty_pages)
-        warnings.append(
-            f"На стр. {pages_str} отсутствует текстовый слой (возможно, сканы или изображения)."
-        )
+        warnings.append(f"На стр. {pages_str} изображения не удалось обнаружить текст.")
 
     return ("\n\n".join(md_parts) + "\n").encode("utf-8")
 
@@ -714,7 +902,10 @@ def process_bytes(
     data: bytes,
     transform: BatchTransform,
     *,
+    ocr_engine: OcrEngine | None = None,
+    status_cb: Callable[[str], None] | None = None,
     warnings: list[str] | None = None,
+    meta: dict[str, Any] | None = None,
 ) -> bytes:
     """Выбирает обработчик по расширению файла."""
     ext = path.suffix.lower()
@@ -729,8 +920,24 @@ def process_bytes(
     if ext == ".xlsx":
         return process_xlsx(data, transform)
     if ext == ".pdf":
-        return process_pdf(data, transform, warnings=warnings)
+        return process_pdf(
+            data,
+            transform,
+            ocr_engine=ocr_engine,
+            status_cb=status_cb,
+            warnings=warnings,
+            meta=meta,
+        )
+    if ext in IMAGE_EXTENSIONS:
+        return process_image(
+            data,
+            transform,
+            ocr_engine=ocr_engine,
+            status_cb=status_cb,
+            warnings=warnings,
+            meta=meta,
+        )
     raise FormatError(
         f"Формат «{ext or '(без расширения)'}» не поддерживается. "
-        "Поддерживаются: .txt, .md, .csv, .json, .docx, .xlsx, .pdf."
+        "Поддерживаются: .txt, .md, .csv, .json, .docx, .xlsx, .pdf и изображения (.png, .jpg, .tiff, .bmp, .webp)."
     )

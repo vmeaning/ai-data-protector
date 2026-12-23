@@ -115,3 +115,31 @@ def test_anonymize_pdf_exports_md_without_mapping_and_blocks_recover(tmp_path: P
     dummy_map.write_text("{}", encoding="utf-8")
     with pytest.raises(FormatError):
         recover_file(pdf, dummy_map, engine)
+
+
+def test_anonymize_image_exports_md_without_mapping_and_blocks_recover(tmp_path: Path):
+    from PIL import Image
+
+    img_path = tmp_path / "scan.png"
+    Image.new("RGB", (32, 32), color="white").save(img_path, format="PNG")
+
+    class _Ocr:
+        def recognize_image(self, _image) -> str:
+            return "Клиент: Иван Петров, ИНН 7707083893"
+
+    engine = FakeEngine()
+    res = anonymize_file(img_path, engine, ocr_engine=_Ocr())
+
+    assert res.output_path.name == "scan_anonymized.md"
+    assert res.mapping_path is None
+    assert res.ocr_used is True
+    assert not list(tmp_path.glob("*.mapping"))
+    md = res.output_path.read_text(encoding="utf-8")
+    assert TAG in md
+    assert TAG_INN in md
+    assert "Иван Петров" not in md
+
+    dummy_map = tmp_path / "any.mapping"
+    dummy_map.write_text("{}", encoding="utf-8")
+    with pytest.raises(FormatError):
+        recover_file(img_path, dummy_map, engine)

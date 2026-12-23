@@ -11,6 +11,16 @@ MAPPING_SUFFIX = ".mapping"
 ANONYMIZED_TAG = "_anonymized"
 RECOVERED_TAG = "_recovered"
 
+IMAGE_EXTENSIONS: tuple[str, ...] = (
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".tif",
+    ".tiff",
+    ".bmp",
+    ".webp",
+)
+
 SUPPORTED_EXTENSIONS: tuple[str, ...] = (
     ".txt",
     ".md",
@@ -19,11 +29,12 @@ SUPPORTED_EXTENSIONS: tuple[str, ...] = (
     ".docx",
     ".xlsx",
     ".pdf",
+    *IMAGE_EXTENSIONS,
 )
 
 # Форматы, для которых выполняется односторонний экспорт в обезличенный `.md`
 # для передачи в LLM (без файла `.mapping` и без обратного восстановления).
-EXPORT_TO_MD_EXTENSIONS: frozenset[str] = frozenset({".pdf"})
+EXPORT_TO_MD_EXTENSIONS: frozenset[str] = frozenset({".pdf", *IMAGE_EXTENSIONS})
 
 
 class MappingError(ValueError):
@@ -33,6 +44,11 @@ class MappingError(ValueError):
 def is_supported_file(path: Path) -> bool:
     """Проверяет, поддерживается ли расширение файла."""
     return path.suffix.lower() in SUPPORTED_EXTENSIONS
+
+
+def is_image_file(path: Path) -> bool:
+    """Возвращает True для поддерживаемых форматов изображений (сканов)."""
+    return path.suffix.lower() in IMAGE_EXTENSIONS
 
 
 def is_export_only_file(path: Path) -> bool:

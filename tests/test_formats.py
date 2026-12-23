@@ -251,6 +251,114 @@ def test_pdf_hyphen_and_wrapped_lines_normalization():
     assert cleaned_tbl == [["ФИО", "Иван Петров"], ["ИНН", "7707083893"]]
 
 
+class _FakeOcrEngine:
+    def __init__(self, responses: list[str]) -> None:
+        self._responses = list(responses)
+        self.calls = 0
+
+    def recognize_image(self, _image) -> str:
+        idx = self.calls
+        self.calls += 1
+        return self._responses[idx] if idx < len(self._responses) else ""
+
+
+def test_pdf_pure_scan_uses_ocr(make_minimal_pdf):
+    scan_pdf = make_minimal_pdf([b"", b""])
+    ocr = _FakeOcrEngine(["Договор с Иван Петров", "ИНН 7707083893"])
+    statuses: list[str] = []
+    meta: dict = {}
+
+    out = process_bytes(
+        Path("scan_ivanov.pdf"),
+        scan_pdf,
+        _fake_mask,
+        ocr_engine=ocr,
+        status_cb=statuses.append,
+        meta=meta,
+    )
+    md = out.decode("utf-8")
+
+    assert ocr.calls == 2
+    assert meta.get("ocr_used") is True
+    assert "отсканированным PDF (2 стр.)" in md
+    assert "scan_ivanov" not in md
+    assert "## Страница 1" in md
+    assert f"Договор с {TAG_PERSON}" in md
+    assert "## Страница 2" in md
+    assert f"ИНН {TAG_INN}" in md
+    assert any("Распознавание страницы 1" in s for s in statuses)
+
+
+def test_pdf_mixed_text_and_scan_page_uses_ocr(make_minimal_pdf):
+    page1 = b"BT /F1 12 Tf 50 750 Td (Client INN: 7707083893) Tj ET"
+    page2 = b""
+    pdf_bytes = make_minimal_pdf([page1, page2])
+    ocr = _FakeOcrEngine(["Подписант: Иван Петров"])
+    meta: dict = {}
+    warnings: list[str] = []
+
+    out = process_bytes(
+        Path("mixed.pdf"),
+        pdf_bytes,
+        _fake_mask,
+        ocr_engine=ocr,
+        warnings=warnings,
+        meta=meta,
+    )
+    md = out.decode("utf-8")
+
+    assert ocr.calls == 1
+    assert meta.get("ocr_used") is True
+    assert warnings == []
+    assert "текстовый слой + распознавание OCR на 1 стр." in md
+    assert "*(страница распознана через OCR)*" in md
+    assert f"Client INN: {TAG_INN}" in md
+    assert f"Подписант: {TAG_PERSON}" in md
+
+
+def test_image_single_and_multipage_ocr_export():
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (40, 20), color="white").save(buf, format="PNG")
+    ocr = _FakeOcrEngine(["Клиент: Иван Петров\n\nИНН: 7707083893"])
+    meta: dict = {}
+
+    out = process_bytes(Path("passport_ivanov.png"), buf.getvalue(), _fake_mask, ocr_engine=ocr, meta=meta)
+    md = out.decode("utf-8")
+
+    assert meta.get("ocr_used") is True
+    assert "отсканированным изображением, текст получен" in md
+    assert "passport_ivanov" not in md
+    assert "## Страница 1" not in md
+    assert f"Клиент: {TAG_PERSON}" in md
+    assert f"ИНН: {TAG_INN}" in md
+
+    # Многостраничный TIFF с одной пустой страницей
+    tbuf = io.BytesIO()
+    Image.new("RGB", (40, 20), color="white").save(
+        tbuf, format="TIFF", save_all=True, append_images=[Image.new("RGB", (40, 20), color="white")]
+    )
+    ocr2 = _FakeOcrEngine(["Иван Петров", ""])
+    warnings: list[str] = []
+    out2 = process_bytes(
+        Path("multi.tiff"), tbuf.getvalue(), _fake_mask, ocr_engine=ocr2, warnings=warnings
+    )
+    md2 = out2.decode("utf-8")
+    assert "отсканированным изображением (2 стр.)" in md2
+    assert "## Страница 1" in md2
+    assert "## Страница 2" in md2
+    assert "текст на странице не обнаружен" in md2
+    assert len(warnings) == 1
+
+    # Пустое изображение (OCR ничего не нашёл) -> FormatError
+    try:
+        process_bytes(Path("blank.png"), buf.getvalue(), _fake_mask, ocr_engine=_FakeOcrEngine([""]))
+        assert False, "Expected FormatError for blank image"
+    except FormatError as exc:
+        assert "не удалось распознать текст" in str(exc).lower()
+
+
 def test_unsupported_extension_raises():
     try:
         process_bytes(Path("file.doc"), b"binary", _fake_mask)

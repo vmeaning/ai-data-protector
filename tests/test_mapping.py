@@ -10,6 +10,7 @@ from pii_protector.mapping import (
     anonymized_output_path,
     find_mapping_for,
     is_export_only_file,
+    is_image_file,
     is_supported_file,
     load_mapping,
     mapping_path_for,
@@ -19,16 +20,37 @@ from pii_protector.mapping import (
 
 
 def test_supported_extensions():
-    for ext in (".txt", ".md", ".csv", ".json", ".docx", ".xlsx", ".pdf", ".DOCX", ".TxT", ".PDF"):
+    for ext in (
+        ".txt",
+        ".md",
+        ".csv",
+        ".json",
+        ".docx",
+        ".xlsx",
+        ".pdf",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".tif",
+        ".tiff",
+        ".bmp",
+        ".webp",
+        ".DOCX",
+        ".TxT",
+        ".PDF",
+        ".PNG",
+        ".JpG",
+    ):
         assert is_supported_file(Path(f"file{ext}"))
-    for ext in (".doc", ".xls", ".mapping", ".png", ""):
+    for ext in (".doc", ".xls", ".mapping", ".gif", ".svg", ""):
         assert not is_supported_file(Path(f"file{ext}"))
 
 
-def test_export_only_pdf_output_path(tmp_path: Path):
+def test_export_only_pdf_and_image_output_path(tmp_path: Path):
     pdf = tmp_path / "report.pdf"
     pdf.write_bytes(b"%PDF-1.4")
     assert is_export_only_file(pdf)
+    assert not is_image_file(pdf)
     assert not is_export_only_file(tmp_path / "report.docx")
 
     out1 = anonymized_output_path(pdf)
@@ -37,6 +59,12 @@ def test_export_only_pdf_output_path(tmp_path: Path):
     out1.write_text("md", encoding="utf-8")
     out2 = anonymized_output_path(pdf)
     assert out2.name == "report_anonymized (2).md"
+
+    img = tmp_path / "scan.jpg"
+    img.write_bytes(b"\xff\xd8\xff")
+    assert is_image_file(img)
+    assert is_export_only_file(img)
+    assert anonymized_output_path(img).name == "scan_anonymized.md"
 
 
 def test_mapping_path_and_discovery(tmp_path: Path):

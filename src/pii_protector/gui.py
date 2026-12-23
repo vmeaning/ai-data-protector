@@ -15,13 +15,16 @@ from tkinter import filedialog, messagebox, ttk
 from .engine import EngineUnavailableError, PiiGuardEngine
 from .formats import FormatError
 from .mapping import (
+    IMAGE_EXTENSIONS,
     MAPPING_SUFFIX,
     SUPPORTED_EXTENSIONS,
     MappingError,
     find_mapping_for,
     is_export_only_file,
+    is_image_file,
     is_supported_file,
 )
+from .ocr import OcrUnavailableError, RapidOcrEngine
 from .service import AnonymizeFileResult, RecoverFileResult, anonymize_file, recover_file
 
 APP_TITLE = "AI Data Protector — pii-guard (pseudonymize)"
@@ -29,6 +32,7 @@ APP_TITLE = "AI Data Protector — pii-guard (pseudonymize)"
 _FILETYPES = [
     ("Поддерживаемые документы", " ".join(f"*{ext}" for ext in SUPPORTED_EXTENSIONS)),
     ("PDF (.pdf — экспорт в .md для LLM)", "*.pdf"),
+    ("Сканы и изображения (OCR → .md)", " ".join(f"*{ext}" for ext in IMAGE_EXTENSIONS)),
     ("Word (.docx)", "*.docx"),
     ("Excel (.xlsx)", "*.xlsx"),
     ("Текст и Markdown (.txt, .md)", "*.txt *.md"),
@@ -84,12 +88,29 @@ class _ActionDialog(tk.Toplevel):
         ttk.Label(frame, text=f"Файл: {file_path.name}", font=("", 10, "bold")).pack(anchor="w")
         ttk.Label(frame, text=f"Папка: {file_path.parent}", foreground="#555").pack(anchor="w", pady=(2, 10))
 
-        if is_export_only_file(file_path):
+        if is_image_file(file_path):
+            msg = (
+                "Текст будет распознан с изображения (OCR), обезличен и сохранён\n"
+                "в новый файл «.md» для передачи в LLM (без файла .mapping).\n\n"
+                "Восстановление обратно в изображение не поддерживается.\n"
+                "Перед отправкой в LLM рекомендуется бегло проверить .md на опечатки OCR."
+            )
+            ttk.Label(frame, text=msg, justify="left", wraplength=440).pack(anchor="w", pady=(0, 14))
+            btns = ttk.Frame(frame)
+            btns.pack(fill="x")
+            btn_export = ttk.Button(
+                btns, text="Распознать и подготовить .md", command=lambda: self._pick("anonymize")
+            )
+            btn_export.pack(side="left", padx=(0, 8))
+            ttk.Button(btns, text="Отмена", command=lambda: self._pick(None)).pack(side="right")
+            btn_export.focus_set()
+            self.bind("<Return>", lambda _e: self._pick("anonymize"))
+        elif is_export_only_file(file_path):
             msg = (
                 "Текст и таблицы будут извлечены из PDF, обезличены и сохранены\n"
                 "в новый файл «.md» для передачи в LLM (без файла .mapping).\n\n"
-                "Восстановление обратно в PDF не поддерживается.\n"
-                "Поддерживаются только незащищённые PDF с текстовым слоем."
+                "Страницы без текстового слоя (сканы) будут автоматически распознаны через OCR.\n"
+                "Восстановление обратно в PDF не поддерживается."
             )
             ttk.Label(frame, text=msg, justify="left", wraplength=440).pack(anchor="w", pady=(0, 14))
             btns = ttk.Frame(frame)
@@ -177,6 +198,7 @@ class PiiProtectorApp(tk.Tk):
         self._engine: PiiGuardEngine | None = None
         self._engine_ner_setting: bool | None = None
         self._recover_engine: PiiGuardEngine | None = None
+        self._ocr_engine: RapidOcrEngine | None = None
         self._item_paths: dict[str, Path] = {}
 
         has_ner_deps = (
@@ -401,7 +423,9 @@ class PiiProtectorApp(tk.Tk):
             self._item_paths[iid] = d
 
         for f in files:
-            if is_export_only_file(f):
+            if is_image_file(f):
+                status = "Скан (OCR) → .md для LLM"
+            elif is_export_only_file(f):
                 status = "PDF → .md для LLM"
             else:
                 has_map = find_mapping_for(f) is not None
@@ -531,16 +555,36 @@ class PiiProtectorApp(tk.Tk):
         self._log.see("end")
         self._log.configure(state="disabled")
 
+    def _get_ocr_engine(self) -> RapidOcrEngine:
+        if self._ocr_engine is None:
+            self._ocr_engine = RapidOcrEngine()
+        return self._ocr_engine
+
+    def _update_status_text(self, text: str) -> None:
+        def _apply() -> None:
+            if self._busy:
+                self._status_var.set(text)
+
+        self._safe_after(_apply)
+
     def _run_anonymize(self, file_path: Path) -> None:
         engine = self._get_engine()
+        ocr_engine = self._get_ocr_engine() if is_export_only_file(file_path) else None
         load_note = "" if engine.is_loaded else " (первый запуск может занять 5–20 сек на загрузку модели)"
-        self._set_busy(True, f"Обезличивание {file_path.name}…{load_note}")
-        self._log_message(f"Старт обезличивания: {file_path.name}")
+        action_label = "Распознавание и обезличивание" if is_image_file(file_path) else "Обезличивание"
+        self._set_busy(True, f"{action_label} {file_path.name}…{load_note}")
+        self._log_message(f"Старт: {file_path.name}")
 
         def _worker() -> None:
             try:
-                result = anonymize_file(file_path, engine, progress=self._update_progress)
-            except (EngineUnavailableError, FormatError, MappingError, OSError) as exc:
+                result = anonymize_file(
+                    file_path,
+                    engine,
+                    ocr_engine=ocr_engine,
+                    progress=self._update_progress,
+                    status_cb=self._update_status_text,
+                )
+            except (EngineUnavailableError, OcrUnavailableError, FormatError, MappingError, OSError) as exc:
                 self._safe_after(lambda e=exc: self._on_error("Ошибка обезличивания", e))
                 return
             except Exception as exc:  # noqa: BLE001
@@ -557,18 +601,26 @@ class PiiProtectorApp(tk.Tk):
             self._log_message(f"ВНИМАНИЕ: {warn}")
 
         if result.mapping_path is None:
+            ocr_tag = ", OCR" if result.ocr_used else ""
             self._log_message(
-                f"Подготовлен .md для LLM ({mode_str}): {result.output_path.name} | "
+                f"Подготовлен .md для LLM ({mode_str}{ocr_tag}): {result.output_path.name} | "
                 f"найдено сущностей: {result.stats.entities_found}, уникальных тегов: {result.stats.unique_tags}"
             )
             self._refresh_listing()
+            ocr_note = (
+                "\n\nИспользовано распознавание текста (OCR): перед отправкой в LLM "
+                "рекомендуется бегло проверить .md на возможные опечатки в ПДн."
+                if result.ocr_used
+                else ""
+            )
             warn_block = ("\n\nВнимание:\n" + "\n".join(f"• {w}" for w in result.warnings)) if result.warnings else ""
             messagebox.showinfo(
                 "Документ подготовлен для LLM",
                 f"Обезличенный Markdown сохранён:\n{result.output_path.name}\n\n"
-                f"Режим: {mode_str}\n"
+                f"Режим: {mode_str}{ocr_tag}\n"
                 f"Найдено ПДн: {result.stats.entities_found} (уникальных тегов: {result.stats.unique_tags})\n\n"
-                "Файл готов к передаче в LLM (исходный PDF не изменён)."
+                "Файл готов к передаче в LLM (исходный файл не изменён)."
+                + ocr_note
                 + warn_block,
                 parent=self,
             )
