@@ -4,13 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ai-data-protector"
-version = "0.2.0"
+version = "0.3.0"
 description = "Локальная GUI-утилита для обратимого обезличивания документов через pii-guard (режим pseudonymize)"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
 dependencies = [
     "lxml>=4.9",
+    "pdfplumber>=0.11",
 ]
 
 [project.scripts]

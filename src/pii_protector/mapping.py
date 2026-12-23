@@ -18,7 +18,12 @@ SUPPORTED_EXTENSIONS: tuple[str, ...] = (
     ".json",
     ".docx",
     ".xlsx",
+    ".pdf",
 )
+
+# Форматы, для которых выполняется односторонний экспорт в обезличенный `.md`
+# для передачи в LLM (без файла `.mapping` и без обратного восстановления).
+EXPORT_TO_MD_EXTENSIONS: frozenset[str] = frozenset({".pdf"})
 
 
 class MappingError(ValueError):
@@ -28,6 +33,11 @@ class MappingError(ValueError):
 def is_supported_file(path: Path) -> bool:
     """Проверяет, поддерживается ли расширение файла."""
     return path.suffix.lower() in SUPPORTED_EXTENSIONS
+
+
+def is_export_only_file(path: Path) -> bool:
+    """Возвращает True для форматов, которые конвертируются в обезличенный `.md` без `.mapping`."""
+    return path.suffix.lower() in EXPORT_TO_MD_EXTENSIONS
 
 
 def mapping_path_for(file_path: Path) -> Path:
@@ -57,16 +67,22 @@ def unique_path(path: Path) -> Path:
 def anonymized_output_path(source: Path) -> Path:
     """Формирует путь для обезличенного файла: `<имя>_anonymized.<ext>`.
 
-    Проверяет, что свободны оба имени: и выходной файл, и его `.mapping`.
+    Для форматов одностороннего экспорта (например, `.pdf`) выходной файл
+    получает расширение `.md` и создаётся без `.mapping`.
+    Для остальных форматов проверяет, что свободны оба имени: и выходной файл, и его `.mapping`.
     """
+    export_only = is_export_only_file(source)
+    out_suffix = ".md" if export_only else source.suffix
     stem = source.stem
     if not stem.endswith(ANONYMIZED_TAG):
         stem = f"{stem}{ANONYMIZED_TAG}"
-    base = source.with_name(f"{stem}{source.suffix}")
+    base = source.with_name(f"{stem}{out_suffix}")
+    if export_only:
+        return unique_path(base)
     if not base.exists() and not mapping_path_for(base).exists():
         return base
     for idx in range(2, 10_000):
-        candidate = source.with_name(f"{stem} ({idx}){source.suffix}")
+        candidate = source.with_name(f"{stem} ({idx}){out_suffix}")
         if not candidate.exists() and not mapping_path_for(candidate).exists():
             return candidate
     raise MappingError(f"Не удалось подобрать свободное имя для файла: {base}")

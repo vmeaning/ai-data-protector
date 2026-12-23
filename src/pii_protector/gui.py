@@ -19,6 +19,7 @@ from .mapping import (
     SUPPORTED_EXTENSIONS,
     MappingError,
     find_mapping_for,
+    is_export_only_file,
     is_supported_file,
 )
 from .service import AnonymizeFileResult, RecoverFileResult, anonymize_file, recover_file
@@ -27,6 +28,7 @@ APP_TITLE = "AI Data Protector — pii-guard (pseudonymize)"
 
 _FILETYPES = [
     ("Поддерживаемые документы", " ".join(f"*{ext}" for ext in SUPPORTED_EXTENSIONS)),
+    ("PDF (.pdf — экспорт в .md для LLM)", "*.pdf"),
     ("Word (.docx)", "*.docx"),
     ("Excel (.xlsx)", "*.xlsx"),
     ("Текст и Markdown (.txt, .md)", "*.txt *.md"),
@@ -82,7 +84,24 @@ class _ActionDialog(tk.Toplevel):
         ttk.Label(frame, text=f"Файл: {file_path.name}", font=("", 10, "bold")).pack(anchor="w")
         ttk.Label(frame, text=f"Папка: {file_path.parent}", foreground="#555").pack(anchor="w", pady=(2, 10))
 
-        if auto_mapping is not None:
+        if is_export_only_file(file_path):
+            msg = (
+                "Текст и таблицы будут извлечены из PDF, обезличены и сохранены\n"
+                "в новый файл «.md» для передачи в LLM (без файла .mapping).\n\n"
+                "Восстановление обратно в PDF не поддерживается.\n"
+                "Поддерживаются только незащищённые PDF с текстовым слоем."
+            )
+            ttk.Label(frame, text=msg, justify="left", wraplength=440).pack(anchor="w", pady=(0, 14))
+            btns = ttk.Frame(frame)
+            btns.pack(fill="x")
+            btn_export = ttk.Button(
+                btns, text="Подготовить .md для LLM", command=lambda: self._pick("anonymize")
+            )
+            btn_export.pack(side="left", padx=(0, 8))
+            ttk.Button(btns, text="Отмена", command=lambda: self._pick(None)).pack(side="right")
+            btn_export.focus_set()
+            self.bind("<Return>", lambda _e: self._pick("anonymize"))
+        elif auto_mapping is not None:
             msg = (
                 f"Найден файл маппинга:\n{auto_mapping.name}\n\n"
                 "Восстановить исходные данные в новый файл с суффиксом «_recovered»?"
@@ -382,8 +401,11 @@ class PiiProtectorApp(tk.Tk):
             self._item_paths[iid] = d
 
         for f in files:
-            has_map = find_mapping_for(f) is not None
-            status = "Найден .mapping → восстановление" if has_map else "Можно обезличить"
+            if is_export_only_file(f):
+                status = "PDF → .md для LLM"
+            else:
+                has_map = find_mapping_for(f) is not None
+                status = "Найден .mapping → восстановление" if has_map else "Можно обезличить"
             try:
                 size_str = _format_size(f.stat().st_size)
             except OSError:
@@ -422,7 +444,7 @@ class PiiProtectorApp(tk.Tk):
             )
             return
 
-        auto_mapping = find_mapping_for(file_path)
+        auto_mapping = None if is_export_only_file(file_path) else find_mapping_for(file_path)
         dialog = _ActionDialog(self, file_path, auto_mapping)
         self.wait_window(dialog)
         choice = dialog.choice
@@ -531,6 +553,27 @@ class PiiProtectorApp(tk.Tk):
     def _on_anonymize_done(self, result: AnonymizeFileResult) -> None:
         self._set_busy(False, f"Готово: {result.output_path.name}")
         mode_str = "NER + правила" if result.stats.ner_enabled else "только правила"
+        for warn in result.warnings:
+            self._log_message(f"ВНИМАНИЕ: {warn}")
+
+        if result.mapping_path is None:
+            self._log_message(
+                f"Подготовлен .md для LLM ({mode_str}): {result.output_path.name} | "
+                f"найдено сущностей: {result.stats.entities_found}, уникальных тегов: {result.stats.unique_tags}"
+            )
+            self._refresh_listing()
+            warn_block = ("\n\nВнимание:\n" + "\n".join(f"• {w}" for w in result.warnings)) if result.warnings else ""
+            messagebox.showinfo(
+                "Документ подготовлен для LLM",
+                f"Обезличенный Markdown сохранён:\n{result.output_path.name}\n\n"
+                f"Режим: {mode_str}\n"
+                f"Найдено ПДн: {result.stats.entities_found} (уникальных тегов: {result.stats.unique_tags})\n\n"
+                "Файл готов к передаче в LLM (исходный PDF не изменён)."
+                + warn_block,
+                parent=self,
+            )
+            return
+
         self._log_message(
             f"Обезличено ({mode_str}): {result.output_path.name} | "
             f"найдено сущностей: {result.stats.entities_found}, уникальных тегов: {result.stats.unique_tags}"

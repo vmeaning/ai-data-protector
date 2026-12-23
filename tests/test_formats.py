@@ -158,9 +158,102 @@ def test_xlsx_shared_strings_and_numeric_cell():
     assert sh_root2.xpath('//s:c[@r="B1"]//s:t', namespaces=ns)[0].text == "7707083893"
 
 
+def test_pdf_export_multipage_and_mixed_scan_warning(make_minimal_pdf):
+    page1 = b"BT /F1 12 Tf 50 750 Td (Client INN: 7707083893) Tj ET"
+    page2 = b""  # страница без текстового слоя (например, скан)
+    pdf_bytes = make_minimal_pdf([page1, page2])
+
+    warnings: list[str] = []
+    out = process_bytes(Path("secret_ivanov.pdf"), pdf_bytes, _fake_mask, warnings=warnings)
+    md = out.decode("utf-8")
+
+    assert "исходный документ был в формате **PDF** (2 стр." in md
+    assert "secret_ivanov" not in md  # имя файла не должно утекать в шапку
+    assert "## Страница 1" in md
+    assert f"Client INN: {TAG_INN}" in md
+    assert "## Страница 2" in md
+    assert "текстовый слой на странице отсутствует" in md
+    assert len(warnings) == 1
+    assert "2" in warnings[0]
+
+
+def test_pdf_export_extracts_markdown_table_without_duplicating_boundary_text(make_minimal_pdf):
+    # Сетка 2x2 с текстом в ячейках + текст на границе верхней линии таблицы
+    stream = (
+        b"BT /F1 12 Tf 50 704 Td (Header line) Tj ET "
+        b"1 w "
+        b"50 700 m 350 700 l S "
+        b"50 670 m 350 670 l S "
+        b"50 640 m 350 640 l S "
+        b"50 700 m 50 640 l S "
+        b"200 700 m 200 640 l S "
+        b"350 700 m 350 640 l S "
+        b"BT /F1 11 Tf "
+        b"60 680 Td (Field) Tj "
+        b"150 0 Td (Value) Tj "
+        b"-150 -30 Td (INN) Tj "
+        b"150 0 Td (7707083893) Tj "
+        b"ET "
+        b"BT /F1 12 Tf 370 698 Td (Side crossing top) Tj ET "
+        b"BT /F1 12 Tf 50 625 Td (Footer line) Tj ET"
+    )
+    pdf_bytes = make_minimal_pdf([stream])
+    out = process_bytes(Path("table.pdf"), pdf_bytes, _fake_mask)
+    md = out.decode("utf-8")
+
+    assert "| Field | Value |" in md
+    assert "| --- | --- |" in md
+    assert f"| INN | {TAG_INN} |" in md
+    assert md.count("Side crossing top") == 1
+    assert "Header line" in md
+    assert "Footer line" in md
+
+
+def test_pdf_scan_only_encrypted_and_corrupted_raise_format_error(make_minimal_pdf, monkeypatch):
+    scan_pdf = make_minimal_pdf([b""])
+    try:
+        process_bytes(Path("scan.pdf"), scan_pdf, _fake_mask)
+        assert False, "Expected FormatError for scan-only PDF"
+    except FormatError as exc:
+        assert "скан" in str(exc).lower()
+
+    try:
+        process_bytes(Path("broken.pdf"), b"not a valid pdf at all", _fake_mask)
+        assert False, "Expected FormatError for corrupted PDF"
+    except FormatError:
+        pass
+
+    import pdfplumber
+    from pdfminer.pdfdocument import PDFPasswordIncorrect
+
+    def _raise_pwd(*_args, **_kwargs):
+        raise PDFPasswordIncorrect()
+
+    monkeypatch.setattr(pdfplumber, "open", _raise_pwd)
+    try:
+        process_bytes(Path("locked.pdf"), scan_pdf, _fake_mask)
+        assert False, "Expected FormatError for encrypted PDF"
+    except FormatError as exc:
+        assert "парол" in str(exc).lower() or "шифрован" in str(exc).lower()
+
+
+def test_pdf_hyphen_and_wrapped_lines_normalization():
+    from pii_protector.formats import _clean_pdf_table, _normalize_pdf_text
+
+    raw = "Контактное лицо: Иван Пет-\nров, ИНН\n7707083893.\n\nВторой абзац."
+    paragraphs = _normalize_pdf_text(raw)
+    assert paragraphs == [
+        "Контактное лицо: Иван Петров, ИНН 7707083893.",
+        "Второй абзац.",
+    ]
+
+    cleaned_tbl = _clean_pdf_table([["ФИО", "Иван Пет-\nров"], ["ИНН", "7707083893"]])
+    assert cleaned_tbl == [["ФИО", "Иван Петров"], ["ИНН", "7707083893"]]
+
+
 def test_unsupported_extension_raises():
     try:
-        process_bytes(Path("file.pdf"), b"%PDF-1.4", _fake_mask)
+        process_bytes(Path("file.doc"), b"binary", _fake_mask)
         assert False, "Expected FormatError"
     except FormatError:
         pass

@@ -1,4 +1,4 @@
-"""Обработка поддерживаемых форматов документов: txt, md, csv, json, docx, xlsx.
+"""Обработка поддерживаемых форматов документов: txt, md, csv, json, docx, xlsx, pdf.
 
 Каждый обработчик извлекает текстовые сегменты документа, передаёт их одним батчем
 в функцию преобразования `transform(list[str]) -> list[str]` (чтобы все ID псевдонимов
@@ -446,8 +446,276 @@ def _rewrite_zip(
     return buf.getvalue()
 
 
+# ------------------------------------------------------------------ pdf (export -> .md)
+_PDF_HYPHEN_RE = re.compile(r"([А-Яа-яЁёA-Za-z])-\s*\n\s*([а-яёa-z])")
+_PDF_LIST_ITEM_RE = re.compile(r"^\s*(?:[-*•–—]|\d+[.)])\s+")
+
+
+def _normalize_pdf_text(raw_text: str) -> list[str]:
+    """Очищает текст со страницы PDF и возвращает список абзацев.
+
+    Склеивает переносы слов и разорванные строки внутри абзаца, чтобы ФИО/ИНН/адреса
+    на границе строки не пропускались движком обезличивания.
+    """
+    text = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+    text = _PDF_HYPHEN_RE.sub(r"\1\2", text)
+
+    paragraphs: list[str] = []
+    for block in re.split(r"\n\s*\n+", text):
+        lines = [line.strip() for line in block.split("\n") if line.strip()]
+        if not lines:
+            continue
+        merged: list[str] = [lines[0]]
+        for line in lines[1:]:
+            prev = merged[-1]
+            is_list = bool(_PDF_LIST_ITEM_RE.match(line))
+            prev_is_list = bool(_PDF_LIST_ITEM_RE.match(prev))
+            starts_continuation = line[0].islower() or line[0] in ",.;:)]"
+            prev_ends_sentence = prev[-1] in ".!?:;"
+            if not is_list and (starts_continuation or (not prev_ends_sentence and not prev_is_list)):
+                merged[-1] = f"{prev} {line}"
+            else:
+                merged.append(line)
+        para = "\n".join(merged).strip()
+        if para:
+            paragraphs.append(para)
+    return paragraphs
+
+
+def _clean_pdf_table(raw_rows: list[list[Any]]) -> list[list[str]] | None:
+    """Нормализует извлечённую таблицу и отсеивает вырожденные рамки."""
+    cleaned: list[list[str]] = []
+    for row in raw_rows:
+        if not row:
+            continue
+        cells: list[str] = []
+        for cell in row:
+            if cell is None:
+                cells.append("")
+                continue
+            cell_text = str(cell).replace("\r\n", "\n").replace("\r", "\n")
+            cell_text = _PDF_HYPHEN_RE.sub(r"\1\2", cell_text)
+            cells.append(re.sub(r"\s+", " ", cell_text).strip())
+        if any(cells):
+            cleaned.append(cells)
+    if not cleaned:
+        return None
+    max_cols = max(len(r) for r in cleaned)
+    if max_cols < 2 and len(cleaned) < 2:
+        return None
+    return [r + [""] * (max_cols - len(r)) for r in cleaned]
+
+
+def _format_markdown_table(rows: list[list[str]]) -> str:
+    """Форматирует таблицу в Markdown-таблицу."""
+    if not rows:
+        return ""
+    max_cols = max(len(r) for r in rows)
+
+    def _esc(val: str) -> str:
+        return re.sub(r"\s+", " ", val).strip().replace("|", "\\|")
+
+    normalized = [[_esc(c) for c in (r + [""] * (max_cols - len(r)))] for r in rows]
+    header = "| " + " | ".join(normalized[0]) + " |"
+    sep = "| " + " | ".join(["---"] * max_cols) + " |"
+    body = ["| " + " | ".join(r) + " |" for r in normalized[1:]]
+    return "\n".join([header, sep, *body])
+
+
+def _extract_pdf_page_blocks(page: Any) -> list[tuple[str, Any]]:
+    """Извлекает со страницы PDF упорядоченные блоки текста и таблиц."""
+    valid_tables: list[tuple[tuple[float, float, float, float], list[list[str]]]] = []
+    try:
+        found = page.find_tables() or []
+    except Exception:  # noqa: BLE001
+        found = []
+
+    for tbl in found:
+        try:
+            raw_rows = tbl.extract() or []
+        except Exception:  # noqa: BLE001
+            continue
+        cleaned = _clean_pdf_table(raw_rows)
+        if cleaned is not None and getattr(tbl, "bbox", None):
+            valid_tables.append((tuple(tbl.bbox), cleaned))
+
+    if not valid_tables:
+        raw_text = page.extract_text() or ""
+        return [("text", p) for p in _normalize_pdf_text(raw_text)]
+
+    valid_tables.sort(key=lambda item: (item[0][1], item[0][0]))
+    table_bboxes = [bbox for bbox, _ in valid_tables]
+
+    def _outside_tables(obj: dict[str, Any]) -> bool:
+        if "x0" not in obj or "top" not in obj:
+            return True
+        cx = (float(obj["x0"]) + float(obj.get("x1", obj["x0"]))) / 2.0
+        cy = (float(obj["top"]) + float(obj.get("bottom", obj["top"]))) / 2.0
+        for x0, top, x1, bottom in table_bboxes:
+            if x0 <= cx <= x1 and top <= cy <= bottom:
+                return False
+        return True
+
+    filtered_page = page.filter(_outside_tables)
+    page_h = float(page.height)
+    blocks: list[tuple[str, Any]] = []
+    cursor_y = 0.0
+
+    def _append_band(y0: float, y1: float, *, include_end: bool = False) -> None:
+        y0_c = max(0.0, min(page_h, y0))
+        y1_c = max(0.0, min(page_h, y1))
+        if y1_c - y0_c <= 0.5:
+            return
+
+        def _in_band(obj: dict[str, Any]) -> bool:
+            if "top" not in obj:
+                return False
+            cy = (float(obj["top"]) + float(obj.get("bottom", obj["top"]))) / 2.0
+            if include_end:
+                return y0_c <= cy <= y1_c
+            return y0_c <= cy < y1_c
+
+        try:
+            band_text = filtered_page.filter(_in_band).extract_text() or ""
+        except Exception:  # noqa: BLE001
+            band_text = ""
+        for para in _normalize_pdf_text(band_text):
+            blocks.append(("text", para))
+
+    for bbox, rows in valid_tables:
+        t_top, t_bottom = float(bbox[1]), float(bbox[3])
+        if t_top > cursor_y:
+            _append_band(cursor_y, t_top)
+        # Текст сбоку от таблицы (если есть) не теряется
+        band_start = max(cursor_y, t_top)
+        if t_bottom > band_start:
+            _append_band(band_start, t_bottom)
+        blocks.append(("table", rows))
+        cursor_y = max(cursor_y, t_bottom)
+
+    if cursor_y < page_h:
+        _append_band(cursor_y, page_h, include_end=True)
+
+    return blocks
+
+
+def process_pdf(
+    data: bytes,
+    transform: BatchTransform,
+    *,
+    warnings: list[str] | None = None,
+) -> bytes:
+    """Извлекает текст и таблицы из незащищённого PDF, обезличивает их и собирает Markdown."""
+    try:
+        import pdfplumber
+        from pdfminer.pdfdocument import PDFEncryptionError, PDFPasswordIncorrect
+        from pdfminer.pdfparser import PDFSyntaxError
+        from pdfminer.psparser import PSEOF
+    except ImportError as exc:
+        raise FormatError(
+            "Для обработки PDF требуется библиотека pdfplumber. "
+            "Запустите `python install.py` для установки зависимостей."
+        ) from exc
+
+    try:
+        pdf_ctx = pdfplumber.open(io.BytesIO(data))
+    except (PDFPasswordIncorrect, PDFEncryptionError) as exc:
+        raise FormatError(
+            "PDF защищён паролем или шифрованием. "
+            "Поддерживаются только незащищённые PDF с текстовым слоем."
+        ) from exc
+    except (PDFSyntaxError, PSEOF, ValueError, TypeError) as exc:
+        raise FormatError("Файл повреждён или не является корректным PDF-документом.") from exc
+    except Exception as exc:  # noqa: BLE001
+        if "password" in str(exc).lower() or "encrypt" in str(exc).lower():
+            raise FormatError(
+                "PDF защищён паролем или шифрованием. "
+                "Поддерживаются только незащищённые PDF с текстовым слоем."
+            ) from exc
+        raise FormatError(f"Не удалось открыть PDF-документ: {exc}") from exc
+
+    with pdf_ctx as pdf:
+        if not getattr(pdf.doc, "is_extractable", True):
+            raise FormatError(
+                "PDF защищён от извлечения текста. "
+                "Поддерживаются только незащищённые PDF с текстовым слоем."
+            )
+
+        total_pages = len(pdf.pages)
+        if total_pages == 0:
+            raise FormatError("PDF-документ не содержит страниц.")
+
+        pages_blocks: list[list[tuple[str, Any]]] = []
+        empty_pages: list[int] = []
+        segments: list[str] = []
+
+        for page_idx, page in enumerate(pdf.pages, start=1):
+            blocks = _extract_pdf_page_blocks(page)
+            page_has_text = False
+            for kind, payload in blocks:
+                if kind == "text":
+                    segments.append(payload)
+                    page_has_text = True
+                elif kind == "table":
+                    for row in payload:
+                        for cell in row:
+                            if cell:
+                                segments.append(cell)
+                                page_has_text = True
+            if not page_has_text:
+                empty_pages.append(page_idx)
+            pages_blocks.append(blocks)
+
+    if not segments:
+        raise FormatError(
+            "В PDF не найден текстовый слой — похоже, это скан. "
+            "Поддерживаются только текстовые PDF; распознавание сканов (OCR) планируется в следующей версии."
+        )
+
+    transformed = transform(segments)
+    if len(transformed) != len(segments):
+        raise FormatError("Внутренняя ошибка: число текстовых фрагментов PDF после обработки не совпало.")
+
+    it = iter(transformed)
+    md_parts: list[str] = [
+        f"> **Примечание:** исходный документ был в формате **PDF** ({total_pages} стр., извлечён текстовый слой).\n"
+        "> Персональные данные заменены на теги `<PII ... />` с помощью AI Data Protector."
+    ]
+
+    for page_idx, blocks in enumerate(pages_blocks, start=1):
+        page_lines: list[str] = [f"## Страница {page_idx}"]
+        if page_idx in empty_pages:
+            page_lines.append("*(текстовый слой на странице отсутствует — возможно, скан или изображение)*")
+        else:
+            for kind, payload in blocks:
+                if kind == "text":
+                    page_lines.append(next(it))
+                elif kind == "table":
+                    new_rows: list[list[str]] = []
+                    for row in payload:
+                        new_rows.append([next(it) if cell else "" for cell in row])
+                    md_tbl = _format_markdown_table(new_rows)
+                    if md_tbl:
+                        page_lines.append(md_tbl)
+        md_parts.append("\n\n".join(page_lines))
+
+    if empty_pages and warnings is not None:
+        pages_str = ", ".join(str(p) for p in empty_pages)
+        warnings.append(
+            f"На стр. {pages_str} отсутствует текстовый слой (возможно, сканы или изображения)."
+        )
+
+    return ("\n\n".join(md_parts) + "\n").encode("utf-8")
+
+
 # ------------------------------------------------------------------ dispatch
-def process_bytes(path: Path, data: bytes, transform: BatchTransform) -> bytes:
+def process_bytes(
+    path: Path,
+    data: bytes,
+    transform: BatchTransform,
+    *,
+    warnings: list[str] | None = None,
+) -> bytes:
     """Выбирает обработчик по расширению файла."""
     ext = path.suffix.lower()
     if ext in (".txt", ".md"):
@@ -460,7 +728,9 @@ def process_bytes(path: Path, data: bytes, transform: BatchTransform) -> bytes:
         return process_docx(data, transform)
     if ext == ".xlsx":
         return process_xlsx(data, transform)
+    if ext == ".pdf":
+        return process_pdf(data, transform, warnings=warnings)
     raise FormatError(
         f"Формат «{ext or '(без расширения)'}» не поддерживается. "
-        "Поддерживаются: .txt, .md, .csv, .json, .docx, .xlsx."
+        "Поддерживаются: .txt, .md, .csv, .json, .docx, .xlsx, .pdf."
     )

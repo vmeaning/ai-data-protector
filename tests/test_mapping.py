@@ -9,6 +9,7 @@ from pii_protector.mapping import (
     MappingError,
     anonymized_output_path,
     find_mapping_for,
+    is_export_only_file,
     is_supported_file,
     load_mapping,
     mapping_path_for,
@@ -18,10 +19,24 @@ from pii_protector.mapping import (
 
 
 def test_supported_extensions():
-    for ext in (".txt", ".md", ".csv", ".json", ".docx", ".xlsx", ".DOCX", ".TxT"):
+    for ext in (".txt", ".md", ".csv", ".json", ".docx", ".xlsx", ".pdf", ".DOCX", ".TxT", ".PDF"):
         assert is_supported_file(Path(f"file{ext}"))
-    for ext in (".pdf", ".doc", ".xls", ".mapping", ".png", ""):
+    for ext in (".doc", ".xls", ".mapping", ".png", ""):
         assert not is_supported_file(Path(f"file{ext}"))
+
+
+def test_export_only_pdf_output_path(tmp_path: Path):
+    pdf = tmp_path / "report.pdf"
+    pdf.write_bytes(b"%PDF-1.4")
+    assert is_export_only_file(pdf)
+    assert not is_export_only_file(tmp_path / "report.docx")
+
+    out1 = anonymized_output_path(pdf)
+    assert out1.name == "report_anonymized.md"
+
+    out1.write_text("md", encoding="utf-8")
+    out2 = anonymized_output_path(pdf)
+    assert out2.name == "report_anonymized (2).md"
 
 
 def test_mapping_path_and_discovery(tmp_path: Path):

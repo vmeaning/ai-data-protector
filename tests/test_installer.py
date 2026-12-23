@@ -25,6 +25,24 @@ def test_probe_missing_venv(tmp_path: Path):
     status = install.probe_venv(tmp_path / ".venv")
     assert status.exists is False
     assert status.has_pii_guard is False
+    assert status.has_pdfplumber is False
+
+
+def test_diagnostics_reports_pdfplumber_when_venv_exists(capsys):
+    status = install.VenvStatus(
+        exists=True,
+        python_version=(3, 12, 7),
+        has_tkinter=True,
+        has_lxml=True,
+        has_pdfplumber=False,
+        has_pii_guard=True,
+        has_spacy_ru=True,
+        has_app=True,
+    )
+    _git, _uv, ready = install.print_diagnostics(status)
+    assert ready is False
+    out = capsys.readouterr().out
+    assert "pdfplumber" in out
 
 
 def test_diagnostics_reports_not_ready_without_venv(tmp_path: Path, capsys):

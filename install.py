@@ -36,6 +36,7 @@ class VenvStatus:
     python_version: tuple[int, int, int] | None = None
     has_tkinter: bool = False
     has_lxml: bool = False
+    has_pdfplumber: bool = False
     has_pii_guard: bool = False
     has_spacy_ru: bool = False
     has_ner_deps: bool = False
@@ -72,6 +73,7 @@ def probe_venv(venv_dir: Path = VENV_DIR) -> VenvStatus:
         "  'version': list(sys.version_info[:3]),\n"
         "  'tkinter': has('tkinter'),\n"
         "  'lxml': has('lxml'),\n"
+        "  'pdfplumber': has('pdfplumber'),\n"
         "  'pii_guard': has('pii_guard'),\n"
         "  'spacy_ru': has('ru_core_news_sm'),\n"
         "  'ner_deps': has('torch') and has('transformers'),\n"
@@ -105,6 +107,7 @@ def probe_venv(venv_dir: Path = VENV_DIR) -> VenvStatus:
         python_version=ver if len(ver) == 3 else None,
         has_tkinter=bool(data.get("tkinter")),
         has_lxml=bool(data.get("lxml")),
+        has_pdfplumber=bool(data.get("pdfplumber")),
         has_pii_guard=bool(data.get("pii_guard")),
         has_spacy_ru=bool(data.get("spacy_ru")),
         has_ner_deps=bool(data.get("ner_deps")),
@@ -189,6 +192,7 @@ def print_diagnostics(status: VenvStatus) -> tuple[bool, bool, bool]:
     print(f"  {'[OK]' if v_ok else '[!]'} Виртуальное окружение .venv: Python {v_str}")
     print(f"  {'[OK]' if status.has_tkinter else '[X]'} tkinter (GUI): {'есть' if status.has_tkinter else 'нет'}")
     print(f"  {'[OK]' if status.has_lxml else '[X]'} lxml (docx/xlsx): {'есть' if status.has_lxml else 'нет'}")
+    print(f"  {'[OK]' if status.has_pdfplumber else '[X]'} pdfplumber (pdf → md): {'есть' if status.has_pdfplumber else 'нет'}")
     print(f"  {'[OK]' if status.has_pii_guard else '[X]'} pii-guard: {'установлен' if status.has_pii_guard else 'не установлен'}")
     print(f"  {'[OK]' if status.has_spacy_ru else '[X]'} spaCy модель ru_core_news_sm: {'установлена' if status.has_spacy_ru else 'не установлена'}")
     print(f"  {'[OK]' if status.has_ner_deps else '[-]'} NER (torch + transformers): {'установлены' if status.has_ner_deps else 'не установлены (доступен только режим правил)'}")
@@ -199,6 +203,7 @@ def print_diagnostics(status: VenvStatus) -> tuple[bool, bool, bool]:
             status.exists,
             status.has_tkinter,
             status.has_lxml,
+            status.has_pdfplumber,
             status.has_pii_guard,
             status.has_spacy_ru,
             status.has_app,
@@ -559,7 +564,7 @@ def main(argv: list[str] | None = None) -> int:
             venv_py,
             ["-e", str(HERE)],
             has_uv=has_uv,
-            desc="Установка AI Data Protector и lxml",
+            desc="Установка AI Data Protector, lxml и pdfplumber",
         )
         if not probe_venv(VENV_DIR).has_spacy_ru:
             _run(

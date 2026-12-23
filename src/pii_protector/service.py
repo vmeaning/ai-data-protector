@@ -6,9 +6,10 @@ from pathlib import Path
 from typing import Callable
 
 from .engine import AnonymizeStats, PiiEngine
-from .formats import process_bytes
+from .formats import FormatError, process_bytes
 from .mapping import (
     anonymized_output_path,
+    is_export_only_file,
     load_mapping,
     mapping_path_for,
     recovered_output_path,
@@ -20,8 +21,9 @@ from .mapping import (
 class AnonymizeFileResult:
     source_path: Path
     output_path: Path
-    mapping_path: Path
+    mapping_path: Path | None
     stats: AnonymizeStats
+    warnings: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -38,7 +40,12 @@ def anonymize_file(
     *,
     progress: Callable[[int, int], None] | None = None,
 ) -> AnonymizeFileResult:
-    """Обезличивает файл в режиме `pseudonymize` и сохраняет рядом `.mapping`."""
+    """Обезличивает файл в режиме `pseudonymize`.
+
+    Для обычных форматов сохраняет рядом `.mapping`.
+    Для форматов одностороннего экспорта (например, `.pdf`) сохраняет
+    обезличенный `.md` для передачи в LLM без файла `.mapping`.
+    """
     source = Path(source_path)
     if not source.is_file():
         raise FileNotFoundError(f"Файл не найден: {source}")
@@ -46,6 +53,7 @@ def anonymize_file(
     raw = source.read_bytes()
     collected_mapping: dict[str, str] = {}
     stats_box: list[AnonymizeStats] = []
+    warnings: list[str] = []
 
     def _transform(segments: list[str]) -> list[str]:
         out, mapping, stats = engine.anonymize_batch(segments, progress=progress)
@@ -53,9 +61,10 @@ def anonymize_file(
         stats_box.append(stats)
         return out
 
-    result_bytes = process_bytes(source, raw, _transform)
+    result_bytes = process_bytes(source, raw, _transform, warnings=warnings)
     out_path = anonymized_output_path(source)
-    map_path = mapping_path_for(out_path)
+    export_only = is_export_only_file(source)
+    map_path = None if export_only else mapping_path_for(out_path)
 
     stats = (
         stats_box[0]
@@ -64,19 +73,21 @@ def anonymize_file(
     )
 
     out_path.write_bytes(result_bytes)
-    save_mapping(
-        map_path,
-        collected_mapping,
-        source_file=source.name,
-        anonymized_file=out_path.name,
-        ner_enabled=stats.ner_enabled,
-    )
+    if map_path is not None:
+        save_mapping(
+            map_path,
+            collected_mapping,
+            source_file=source.name,
+            anonymized_file=out_path.name,
+            ner_enabled=stats.ner_enabled,
+        )
 
     return AnonymizeFileResult(
         source_path=source,
         output_path=out_path,
         mapping_path=map_path,
         stats=stats,
+        warnings=tuple(warnings),
     )
 
 
@@ -91,6 +102,11 @@ def recover_file(
     source = Path(source_path)
     if not source.is_file():
         raise FileNotFoundError(f"Файл не найден: {source}")
+    if is_export_only_file(source):
+        raise FormatError(
+            f"Восстановление файлов {source.suffix.upper()} не поддерживается. "
+            "Для PDF доступен только экспорт в обезличенный .md для работы с LLM."
+        )
 
     mapping = load_mapping(Path(mapping_path))
     raw = source.read_bytes()

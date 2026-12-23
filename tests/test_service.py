@@ -3,11 +3,15 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Callable
 
+import pytest
+
 from pii_protector.engine import AnonymizeStats
+from pii_protector.formats import FormatError
 from pii_protector.mapping import find_mapping_for
 from pii_protector.service import anonymize_file, recover_file
 
 TAG = '<PII type="PERSON" gender="male" id="1" />'
+TAG_INN = '<PII type="INN" id="1" />'
 
 
 class FakeEngine:
@@ -26,6 +30,10 @@ class FakeEngine:
                 found += t.count("Иван Петров")
                 mapping[TAG] = "Иван Петров"
                 t = t.replace("Иван Петров", TAG)
+            if "7707083893" in t:
+                found += t.count("7707083893")
+                mapping[TAG_INN] = "7707083893"
+                t = t.replace("7707083893", TAG_INN)
             out.append(t)
         if progress:
             progress(1, 1)
@@ -86,3 +94,24 @@ def test_recover_renamed_llm_file_with_manual_mapping(tmp_path: Path):
     rec = recover_file(llm_file, res.mapping_path, engine)
     assert rec.output_path.name == "draft_from_llm_recovered.md"
     assert rec.output_path.read_text(encoding="utf-8") == "Ответ для Иван Петров: всё готово."
+
+
+def test_anonymize_pdf_exports_md_without_mapping_and_blocks_recover(tmp_path: Path, make_minimal_pdf):
+    pdf = tmp_path / "contract.pdf"
+    pdf.write_bytes(make_minimal_pdf([b"BT /F1 12 Tf 50 750 Td (INN 7707083893) Tj ET"]))
+
+    engine = FakeEngine()
+    res = anonymize_file(pdf, engine)
+
+    assert res.output_path.name == "contract_anonymized.md"
+    assert res.mapping_path is None
+    assert not list(tmp_path.glob("*.mapping"))
+    md = res.output_path.read_text(encoding="utf-8")
+    assert "## Страница 1" in md
+    assert TAG_INN in md
+    assert "7707083893" not in md
+
+    dummy_map = tmp_path / "any.mapping"
+    dummy_map.write_text("{}", encoding="utf-8")
+    with pytest.raises(FormatError):
+        recover_file(pdf, dummy_map, engine)
