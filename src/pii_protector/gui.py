@@ -25,7 +25,17 @@ from .mapping import (
     is_supported_file,
 )
 from .ocr import OcrUnavailableError, RapidOcrEngine
-from .service import AnonymizeFileResult, RecoverFileResult, anonymize_file, recover_file
+from .service import (
+    AnonymizeFileResult,
+    BatchResult,
+    RecoverFileResult,
+    anonymize_batch_files,
+    anonymize_file,
+    collect_folder_files,
+    filter_batch_files,
+    recover_batch_files,
+    recover_file,
+)
 
 APP_TITLE = "AI Data Protector — pii-guard (pseudonymize)"
 
@@ -179,6 +189,175 @@ class _ActionDialog(tk.Toplevel):
         self.destroy()
 
 
+class _BatchActionDialog(tk.Toplevel):
+    """Модальный диалог выбора действия для пачки файлов или папки."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        *,
+        files: list[Path] | None = None,
+        folder: Path | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.title("Массовая обработка")
+        self.resizable(False, False)
+        self.transient(parent)
+        self.grab_set()
+
+        self._folder = folder
+        self._fixed_files = list(files) if files is not None else None
+        self.choice: str | None = None
+        self.selected_files: list[Path] = []
+
+        self._recursive_var = tk.BooleanVar(value=False)
+        self._max_depth_var = tk.IntVar(value=1)
+        self._summary_var = tk.StringVar()
+
+        frame = ttk.Frame(self, padding=16)
+        frame.pack(fill="both", expand=True)
+
+        if folder is not None:
+            ttk.Label(frame, text=f"Папка: {folder.name}", font=("", 10, "bold")).pack(anchor="w")
+            ttk.Label(frame, text=str(folder), foreground="#555").pack(anchor="w", pady=(2, 10))
+
+            opts = ttk.Frame(frame)
+            opts.pack(fill="x", pady=(0, 10))
+
+            self._chk_recursive = ttk.Checkbutton(
+                opts,
+                text="Включая подпапки",
+                variable=self._recursive_var,
+                command=self._on_options_changed,
+            )
+            self._chk_recursive.pack(side="left")
+
+            ttk.Label(opts, text="Макс. глубина:").pack(side="left", padx=(14, 4))
+            self._spin_depth = ttk.Spinbox(
+                opts,
+                from_=1,
+                to=20,
+                width=4,
+                textvariable=self._max_depth_var,
+                state="disabled",
+                command=self._on_options_changed,
+            )
+            self._spin_depth.pack(side="left")
+            self._spin_depth.bind("<Return>", lambda _e: self._on_options_changed())
+            self._spin_depth.bind("<FocusOut>", lambda _e: self._on_options_changed())
+        else:
+            count = len(self._fixed_files or [])
+            ttk.Label(frame, text=f"Выбрано файлов: {count}", font=("", 10, "bold")).pack(anchor="w")
+            if self._fixed_files:
+                parents = {p.parent for p in self._fixed_files}
+                if len(parents) == 1:
+                    ttk.Label(frame, text=f"Папка: {next(iter(parents))}", foreground="#555").pack(
+                        anchor="w", pady=(2, 10)
+                    )
+                else:
+                    ttk.Label(frame, text=f"Папок: {len(parents)}", foreground="#555").pack(
+                        anchor="w", pady=(2, 10)
+                    )
+
+        ttk.Label(frame, textvariable=self._summary_var, justify="left", wraplength=460).pack(
+            anchor="w", pady=(0, 14)
+        )
+
+        btns = ttk.Frame(frame)
+        btns.pack(fill="x")
+
+        self._btn_anonymize = ttk.Button(
+            btns, text="Обезличить", command=lambda: self._pick("anonymize")
+        )
+        self._btn_anonymize.pack(side="left", padx=(0, 8))
+
+        self._btn_recover = ttk.Button(
+            btns, text="Восстановить", command=lambda: self._pick("recover")
+        )
+        self._btn_recover.pack(side="left", padx=(0, 8))
+
+        ttk.Button(btns, text="Отмена", command=lambda: self._pick(None)).pack(side="right")
+
+        self.bind("<Escape>", lambda _e: self._pick(None))
+        self.protocol("WM_DELETE_WINDOW", lambda: self._pick(None))
+
+        self._recalculate()
+
+        self.update_idletasks()
+        pw = parent.winfo_width()
+        ph = parent.winfo_height()
+        px = parent.winfo_rootx()
+        py = parent.winfo_rooty()
+        w = self.winfo_width()
+        h = self.winfo_height()
+        x = max(0, px + (pw - w) // 2)
+        y = max(0, py + (ph - h) // 2)
+        self.geometry(f"+{x}+{y}")
+
+    def _get_max_depth(self) -> int:
+        try:
+            val = int(self._max_depth_var.get())
+        except (tk.TclError, ValueError):
+            val = 1
+        val = max(1, min(20, val))
+        self._max_depth_var.set(val)
+        return val
+
+    def _on_options_changed(self) -> None:
+        if self._folder is not None:
+            recursive = bool(self._recursive_var.get())
+            self._spin_depth.configure(state="normal" if recursive else "disabled")
+        self._recalculate()
+
+    def _recalculate(self) -> None:
+        if self._folder is not None:
+            recursive = bool(self._recursive_var.get())
+            depth = self._get_max_depth() if recursive else 0
+            try:
+                files = collect_folder_files(self._folder, recursive=recursive, max_depth=depth)
+            except OSError as exc:
+                self.selected_files = []
+                self._summary_var.set(f"Не удалось прочитать папку: {exc}")
+                self._btn_anonymize.configure(state="disabled", text="Обезличить (0)")
+                self._btn_recover.configure(state="disabled", text="Восстановить (0)")
+                return
+        else:
+            files = list(self._fixed_files or [])
+
+        self.selected_files = files
+        anon_ready, anon_skipped = filter_batch_files(files, action="anonymize")
+        rec_ready, _rec_skipped = filter_batch_files(files, action="recover")
+        export_only_count = sum(1 for p in anon_ready if is_export_only_file(p))
+
+        lines = [
+            f"Всего поддерживаемых файлов: {len(files)}",
+            f"• К обезличиванию: {len(anon_ready)}"
+            + (f" (пропущено уже обработанных/неподходящих: {len(anon_skipped)})" if anon_skipped else ""),
+            f"• К восстановлению (найден .mapping): {len(rec_ready)}",
+        ]
+        if export_only_count:
+            lines.append(
+                f"\nИз них PDF/изображений: {export_only_count} — при обезличивании "
+                "будут экспортированы в .md без .mapping (при восстановлении пропускаются)."
+            )
+        if not anon_ready and not rec_ready:
+            lines.append("\nНет файлов, подходящих для обработки.")
+
+        self._summary_var.set("\n".join(lines))
+        self._btn_anonymize.configure(
+            text=f"Обезличить ({len(anon_ready)})",
+            state="normal" if anon_ready else "disabled",
+        )
+        self._btn_recover.configure(
+            text=f"Восстановить ({len(rec_ready)})",
+            state="normal" if rec_ready else "disabled",
+        )
+
+    def _pick(self, value: str | None) -> None:
+        self.choice = value
+        self.destroy()
+
+
 class PiiProtectorApp(tk.Tk):
     def __init__(self, initial_path: Path | None = None) -> None:
         super().__init__()
@@ -200,6 +379,11 @@ class PiiProtectorApp(tk.Tk):
         self._recover_engine: PiiGuardEngine | None = None
         self._ocr_engine: RapidOcrEngine | None = None
         self._item_paths: dict[str, Path] = {}
+        self._parent_item_id: str | None = None
+        self._cancel_event: threading.Event | None = None
+        self._batch_index = 0
+        self._batch_total = 0
+        self._batch_current_name = ""
 
         has_ner_deps = (
             importlib.util.find_spec("torch") is not None
@@ -208,7 +392,9 @@ class PiiProtectorApp(tk.Tk):
         self._use_ner_var = tk.BooleanVar(value=has_ner_deps)
         self._drive_var = tk.StringVar()
         self._dir_var = tk.StringVar(value=str(self._current_dir))
-        self._status_var = tk.StringVar(value="Выберите файл (двойной клик или кнопка «Выбрать файл…»)")
+        self._status_var = tk.StringVar(
+            value="Выберите файл(ы) (Ctrl/Shift для нескольких) или папку для обработки"
+        )
 
         self._build_ui()
         self._sync_drive_selector()
@@ -263,7 +449,7 @@ class PiiProtectorApp(tk.Tk):
         self._btn_dir = ttk.Button(nav, text="Папка…", command=self._choose_directory)
         self._btn_dir.pack(side="left", padx=(0, 4))
 
-        self._btn_file = ttk.Button(nav, text="Выбрать файл…", command=self._choose_file_dialog)
+        self._btn_file = ttk.Button(nav, text="Выбрать файлы…", command=self._choose_file_dialog)
         self._btn_file.pack(side="left")
 
         # Список файлов в текущей папке
@@ -271,7 +457,7 @@ class PiiProtectorApp(tk.Tk):
         list_frame.pack(fill="both", expand=True)
 
         columns = ("name", "status", "size")
-        self._tree = ttk.Treeview(list_frame, columns=columns, show="headings", selectmode="browse")
+        self._tree = ttk.Treeview(list_frame, columns=columns, show="headings", selectmode="extended")
         self._tree.heading("name", text="Имя файла / папки")
         self._tree.heading("status", text="Статус")
         self._tree.heading("size", text="Размер")
@@ -286,13 +472,26 @@ class PiiProtectorApp(tk.Tk):
 
         self._tree.bind("<Double-1>", self._on_tree_activate)
         self._tree.bind("<Return>", self._on_tree_activate)
+        self._tree.bind("<<TreeviewSelect>>", self._on_tree_select)
 
         # Панель действий и настроек
         controls = ttk.Frame(root)
         controls.pack(fill="x", pady=(8, 6))
 
-        self._btn_process = ttk.Button(controls, text="Обработать выбранный", command=self._process_selected)
+        self._btn_process = ttk.Button(
+            controls, text="Обработать файлы", command=self._process_selected, state="disabled"
+        )
         self._btn_process.pack(side="left", padx=(0, 6))
+
+        self._btn_process_folder = ttk.Button(
+            controls, text="Обработать папку", command=self._process_selected_folder, state="disabled"
+        )
+        self._btn_process_folder.pack(side="left", padx=(0, 6))
+
+        self._btn_cancel = ttk.Button(
+            controls, text="Отмена", command=self._cancel_batch, state="disabled"
+        )
+        self._btn_cancel.pack(side="left", padx=(0, 6))
 
         self._btn_refresh = ttk.Button(controls, text="Обновить", command=self._refresh_listing)
         self._btn_refresh.pack(side="left", padx=(0, 6))
@@ -374,18 +573,24 @@ class PiiProtectorApp(tk.Tk):
     def _choose_file_dialog(self) -> None:
         if self._busy:
             return
-        chosen = filedialog.askopenfilename(
+        chosen = filedialog.askopenfilenames(
             parent=self,
             initialdir=str(self._current_dir),
-            title="Выберите файл для обезличивания или восстановления",
+            title="Выберите один или несколько файлов для обработки",
             filetypes=_FILETYPES,
         )
         if not chosen:
             return
-        file_path = Path(chosen)
-        if file_path.parent.is_dir() and file_path.parent.resolve() != self._current_dir:
-            self._set_dir(file_path.parent)
-        self._handle_selected_file(file_path)
+        paths = [Path(p) for p in chosen]
+        if len(paths) == 1:
+            file_path = paths[0]
+            if file_path.parent.is_dir() and file_path.parent.resolve() != self._current_dir:
+                self._set_dir(file_path.parent)
+            self._handle_selected_file(file_path)
+            return
+        if paths[0].parent.is_dir() and paths[0].parent.resolve() != self._current_dir:
+            self._set_dir(paths[0].parent)
+        self._handle_selected_files(paths)
 
     def _open_current_dir(self) -> None:
         try:
@@ -401,15 +606,18 @@ class PiiProtectorApp(tk.Tk):
     def _refresh_listing(self) -> None:
         self._tree.delete(*self._tree.get_children())
         self._item_paths.clear()
+        self._parent_item_id = None
 
         if self._current_dir.parent != self._current_dir:
             iid = self._tree.insert("", "end", values=("📁 ..", "Папка выше", ""))
             self._item_paths[iid] = self._current_dir.parent
+            self._parent_item_id = iid
 
         try:
             entries = list(self._current_dir.iterdir())
         except OSError as exc:
             self._log_message(f"Не удалось прочитать папку {self._current_dir}: {exc}")
+            self._update_action_buttons()
             return
 
         dirs = sorted((e for e in entries if e.is_dir()), key=lambda p: p.name.lower())
@@ -437,25 +645,91 @@ class PiiProtectorApp(tk.Tk):
             iid = self._tree.insert("", "end", values=(f"📄 {f.name}", status, size_str))
             self._item_paths[iid] = f
 
+        self._update_action_buttons()
+
+    def _get_selected_files_and_dirs(self) -> tuple[list[Path], list[Path]]:
+        files: list[Path] = []
+        dirs: list[Path] = []
+        for iid in self._tree.selection():
+            if iid == self._parent_item_id:
+                continue
+            target = self._item_paths.get(iid)
+            if target is None:
+                continue
+            if target.is_dir():
+                dirs.append(target)
+            elif target.is_file():
+                files.append(target)
+        return files, dirs
+
+    def _on_tree_select(self, _event=None) -> None:
+        self._update_action_buttons()
+
+    def _update_action_buttons(self) -> None:
+        if self._busy:
+            self._btn_process.configure(state="disabled")
+            self._btn_process_folder.configure(state="disabled")
+            return
+        files, dirs = self._get_selected_files_and_dirs()
+        if len(files) == 1:
+            self._btn_process.configure(text="Обработать файл", state="normal")
+        elif len(files) > 1:
+            self._btn_process.configure(text=f"Обработать файлы ({len(files)})", state="normal")
+        else:
+            self._btn_process.configure(text="Обработать файлы", state="disabled")
+
+        if len(dirs) == 1 and not files:
+            self._btn_process_folder.configure(state="normal")
+        else:
+            self._btn_process_folder.configure(state="disabled")
+
     def _on_tree_activate(self, _event=None) -> None:
         if self._busy:
             return
+        sel = self._tree.selection()
+        if not sel:
+            return
+        if len(sel) == 1:
+            target = self._item_paths.get(sel[0])
+            if target is not None and target.is_dir():
+                self._set_dir(target)
+                return
         self._process_selected()
 
     def _process_selected(self) -> None:
         if self._busy:
             return
-        sel = self._tree.selection()
-        if not sel:
-            messagebox.showinfo("Файл не выбран", "Выберите файл в списке или нажмите «Выбрать файл…».", parent=self)
+        files, _dirs = self._get_selected_files_and_dirs()
+        if not files:
             return
-        target = self._item_paths.get(sel[0])
-        if target is None:
+        if len(files) == 1:
+            self._handle_selected_file(files[0])
+        else:
+            self._handle_selected_files(files)
+
+    def _process_selected_folder(self) -> None:
+        if self._busy:
             return
-        if target.is_dir():
-            self._set_dir(target)
+        files, dirs = self._get_selected_files_and_dirs()
+        if len(dirs) != 1 or files:
             return
-        self._handle_selected_file(target)
+        self._handle_selected_folder(dirs[0])
+
+    def _handle_selected_files(self, files: list[Path]) -> None:
+        dialog = _BatchActionDialog(self, files=files)
+        self.wait_window(dialog)
+        if dialog.choice == "anonymize":
+            self._run_batch_anonymize(dialog.selected_files)
+        elif dialog.choice == "recover":
+            self._run_batch_recover(dialog.selected_files)
+
+    def _handle_selected_folder(self, folder: Path) -> None:
+        dialog = _BatchActionDialog(self, folder=folder)
+        self.wait_window(dialog)
+        if dialog.choice == "anonymize":
+            self._run_batch_anonymize(dialog.selected_files)
+        elif dialog.choice == "recover":
+            self._run_batch_recover(dialog.selected_files)
 
     # ------------------------------------------------------------------ workflow
     def _handle_selected_file(self, file_path: Path) -> None:
@@ -514,14 +788,13 @@ class PiiProtectorApp(tk.Tk):
         except tk.TclError:
             pass
 
-    def _set_busy(self, busy: bool, status_text: str = "") -> None:
+    def _set_busy(self, busy: bool, status_text: str = "", *, cancellable: bool = False) -> None:
         self._busy = busy
         state = "disabled" if busy else "normal"
         for widget in (
             self._btn_up,
             self._btn_dir,
             self._btn_file,
-            self._btn_process,
             self._btn_refresh,
             self._chk_ner,
             self._dir_entry,
@@ -529,6 +802,8 @@ class PiiProtectorApp(tk.Tk):
             widget.configure(state=state)
         if self._drive_combo is not None:
             self._drive_combo.configure(state="disabled" if busy else "readonly")
+        self._btn_cancel.configure(state="normal" if (busy and cancellable) else "disabled")
+        self._update_action_buttons()
         if status_text:
             self._status_var.set(status_text)
         if busy:
@@ -537,6 +812,10 @@ class PiiProtectorApp(tk.Tk):
         else:
             self._progress.stop()
             self._progress.configure(mode="determinate", value=0)
+            self._cancel_event = None
+            self._batch_index = 0
+            self._batch_total = 0
+            self._batch_current_name = ""
 
     def _update_progress(self, done: int, total: int) -> None:
         def _apply() -> None:
@@ -677,6 +956,194 @@ class PiiProtectorApp(tk.Tk):
         self._set_busy(False, f"Ошибка: {type(exc).__name__}")
         self._log_message(f"ОШИБКА: {exc}")
         messagebox.showerror(title, str(exc), parent=self)
+
+    def _cancel_batch(self) -> None:
+        if self._cancel_event is not None and not self._cancel_event.is_set():
+            self._cancel_event.set()
+            self._btn_cancel.configure(state="disabled")
+            self._status_var.set("Отмена после завершения текущего файла…")
+            self._log_message("Запрошена отмена пакетной обработки…")
+
+    def _update_batch_file_progress(self, idx: int, total: int, file_path: Path) -> None:
+        def _apply() -> None:
+            if not self._busy:
+                return
+            self._batch_index = idx
+            self._batch_total = total
+            self._batch_current_name = file_path.name
+            self._progress.stop()
+            self._progress.configure(
+                mode="determinate",
+                maximum=max(1, total * 100),
+                value=(idx - 1) * 100,
+            )
+            self._status_var.set(f"Файл {idx}/{total}: {file_path.name}…")
+
+        self._safe_after(_apply)
+
+    def _update_batch_item_progress(self, done: int, total: int) -> None:
+        def _apply() -> None:
+            if not self._busy or self._batch_total <= 0:
+                return
+            frac = min(1.0, done / max(1, total))
+            overall = (self._batch_index - 1) * 100 + int(frac * 100)
+            self._progress.stop()
+            self._progress.configure(
+                mode="determinate",
+                maximum=max(1, self._batch_total * 100),
+                value=overall,
+            )
+            self._status_var.set(
+                f"Файл {self._batch_index}/{self._batch_total}: "
+                f"{self._batch_current_name} (фрагмент {done}/{total})…"
+            )
+
+        self._safe_after(_apply)
+
+    def _update_batch_status_text(self, text: str) -> None:
+        def _apply() -> None:
+            if not self._busy:
+                return
+            if self._batch_total > 0:
+                self._status_var.set(
+                    f"Файл {self._batch_index}/{self._batch_total}: {self._batch_current_name} — {text}"
+                )
+            else:
+                self._status_var.set(text)
+
+        self._safe_after(_apply)
+
+    def _run_batch_anonymize(self, files: list[Path]) -> None:
+        ready, _skipped = filter_batch_files(files, action="anonymize")
+        if not ready:
+            messagebox.showinfo(
+                "Нет файлов для обработки",
+                "Среди выбранных нет файлов, подходящих для обезличивания.",
+                parent=self,
+            )
+            return
+
+        engine = self._get_engine()
+        needs_ocr = any(is_export_only_file(p) for p in ready)
+        ocr_engine = self._get_ocr_engine() if needs_ocr else None
+        cancel_event = threading.Event()
+        self._cancel_event = cancel_event
+
+        load_note = "" if engine.is_loaded else " (инициализация модели…)"
+        self._set_busy(
+            True,
+            f"Пакетное обезличивание ({len(ready)} ф.)…{load_note}",
+            cancellable=True,
+        )
+        self._log_message(f"Старт пакетного обезличивания: {len(ready)} файл(ов)")
+
+        def _on_item_done(res: AnonymizeFileResult) -> None:
+            ocr_tag = ", OCR" if res.ocr_used else ""
+            self._safe_after(
+                lambda r=res, tag=ocr_tag: self._log_message(
+                    f"  OK{tag}: {r.source_path.name} → {r.output_path.name} "
+                    f"(ПДн: {r.stats.entities_found}, тегов: {r.stats.unique_tags})"
+                )
+            )
+
+        def _on_item_error(path: Path, exc: Exception) -> None:
+            self._safe_after(
+                lambda p=path, e=exc: self._log_message(f"  ОШИБКА [{p.name}]: {e}")
+            )
+
+        def _worker() -> None:
+            batch_res = anonymize_batch_files(
+                files,
+                engine,
+                ocr_engine=ocr_engine,
+                cancel_event=cancel_event,
+                file_progress=self._update_batch_file_progress,
+                item_progress=self._update_batch_item_progress,
+                status_cb=self._update_batch_status_text,
+                on_item_done=_on_item_done,
+                on_item_error=_on_item_error,
+            )
+            self._safe_after(lambda r=batch_res: self._on_batch_done(r))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _run_batch_recover(self, files: list[Path]) -> None:
+        ready, _skipped = filter_batch_files(files, action="recover")
+        if not ready:
+            messagebox.showinfo(
+                "Нет файлов для восстановления",
+                "Среди выбранных нет файлов с найденным .mapping.",
+                parent=self,
+            )
+            return
+
+        engine = self._get_recover_engine()
+        cancel_event = threading.Event()
+        self._cancel_event = cancel_event
+
+        load_note = "" if engine.is_loaded else " (инициализация pii-guard…)"
+        self._set_busy(
+            True,
+            f"Пакетное восстановление ({len(ready)} ф.)…{load_note}",
+            cancellable=True,
+        )
+        self._log_message(f"Старт пакетного восстановления: {len(ready)} файл(ов)")
+
+        def _on_item_done(res: RecoverFileResult) -> None:
+            self._safe_after(
+                lambda r=res: self._log_message(
+                    f"  OK: {r.source_path.name} → {r.output_path.name} "
+                    f"(записей в маппинге: {r.mapping_entries})"
+                )
+            )
+
+        def _on_item_error(path: Path, exc: Exception) -> None:
+            self._safe_after(
+                lambda p=path, e=exc: self._log_message(f"  ОШИБКА [{p.name}]: {e}")
+            )
+
+        def _worker() -> None:
+            batch_res = recover_batch_files(
+                files,
+                engine,
+                cancel_event=cancel_event,
+                file_progress=self._update_batch_file_progress,
+                item_progress=self._update_batch_item_progress,
+                on_item_done=_on_item_done,
+                on_item_error=_on_item_error,
+            )
+            self._safe_after(lambda r=batch_res: self._on_batch_done(r))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_batch_done(self, result: BatchResult) -> None:
+        action_title = "Обезличивание" if result.action == "anonymize" else "Восстановление"
+        status_prefix = "Отменено" if result.cancelled else "Готово"
+        summary_line = (
+            f"{status_prefix}: обработано {len(result.succeeded)}, "
+            f"ошибок {len(result.errors)}, пропущено {len(result.skipped)}"
+        )
+        self._set_busy(False, summary_line)
+        self._log_message(f"Пакетная обработка завершена — {summary_line}")
+        self._refresh_listing()
+
+        lines = [
+            f"Обработано успешно: {len(result.succeeded)}",
+            f"Пропущено: {len(result.skipped)}",
+            f"Ошибок: {len(result.errors)}",
+        ]
+        if result.cancelled:
+            lines.append("\nОбработка была остановлена пользователем.")
+        if result.errors:
+            preview = "\n".join(f"• {p.name}: {msg}" for p, msg in result.errors[:5])
+            extra = f"\n… и ещё {len(result.errors) - 5} (см. журнал)" if len(result.errors) > 5 else ""
+            lines.append(f"\nОшибки:\n{preview}{extra}")
+
+        messagebox.showinfo(
+            f"{action_title} завершено" if not result.cancelled else f"{action_title} отменено",
+            "\n".join(lines),
+            parent=self,
+        )
 
 
 def main() -> int:

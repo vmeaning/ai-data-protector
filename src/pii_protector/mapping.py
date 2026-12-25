@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -10,6 +11,9 @@ from pathlib import Path
 MAPPING_SUFFIX = ".mapping"
 ANONYMIZED_TAG = "_anonymized"
 RECOVERED_TAG = "_recovered"
+
+_ANONYMIZED_STEM_RE = re.compile(rf"{re.escape(ANONYMIZED_TAG)}(?: \(\d+\))?$", re.IGNORECASE)
+_RECOVERED_STEM_RE = re.compile(rf"{re.escape(RECOVERED_TAG)}(?: \(\d+\))?$", re.IGNORECASE)
 
 IMAGE_EXTENSIONS: tuple[str, ...] = (
     ".png",
@@ -54,6 +58,21 @@ def is_image_file(path: Path) -> bool:
 def is_export_only_file(path: Path) -> bool:
     """Возвращает True для форматов, которые конвертируются в обезличенный `.md` без `.mapping`."""
     return path.suffix.lower() in EXPORT_TO_MD_EXTENSIONS
+
+
+def is_anonymized_filename(path: Path) -> bool:
+    """Возвращает True, если имя файла имеет суффикс `_anonymized` (или `_anonymized (N)`)."""
+    return bool(_ANONYMIZED_STEM_RE.search(path.stem))
+
+
+def is_recovered_filename(path: Path) -> bool:
+    """Возвращает True, если имя файла имеет суффикс `_recovered` (или `_recovered (N)`)."""
+    return bool(_RECOVERED_STEM_RE.search(path.stem))
+
+
+def is_processed_filename(path: Path) -> bool:
+    """Возвращает True, если файл уже является результатом обезличивания или восстановления."""
+    return is_anonymized_filename(path) or is_recovered_filename(path)
 
 
 def mapping_path_for(file_path: Path) -> Path:
