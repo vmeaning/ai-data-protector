@@ -10,7 +10,9 @@ import codecs
 import csv
 import io
 import json
+import posixpath
 import re
+from urllib.parse import unquote
 import zipfile
 from pathlib import Path
 from typing import Any, Callable
@@ -33,6 +35,12 @@ A_NS = {
 S_NS = {
     "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
     "http://purl.oclc.org/ooxml/spreadsheetml/main",
+}
+V_NS = {
+    "urn:schemas-microsoft-com:vml",
+}
+MC_NS = {
+    "http://schemas.openxmlformats.org/markup-compatibility/2006",
 }
 XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
 
@@ -207,59 +215,441 @@ def _open_zip(data: bytes) -> zipfile.ZipFile:
 
 # ------------------------------------------------------------------ docx
 _DOCX_TEXT_PART_RE = re.compile(
-    r"^word/(document|header\d+|footer\d+|footnotes|endnotes|comments)\.xml$",
+    r"^word/(?:document\d*|header[^/]*|footer[^/]*|footnotes\d*|endnotes\d*|comments\d*)\.xml$",
+    re.IGNORECASE,
+)
+
+_DOCX_REL_TYPES = (
+    "/officedocument",
+    "/header",
+    "/footer",
+    "/footnotes",
+    "/endnotes",
+    "/comments",
+)
+
+_DOCX_CONTENT_TYPES = {
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.endnotes+xml",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml",
+}
+
+_DOCX_CORE_PROP_TAGS = {
+    "title",
+    "subject",
+    "creator",
+    "description",
+    "keywords",
+    "lastModifiedBy",
+    "category",
+}
+
+_DOCX_APP_PROP_TAGS = {
+    "Company",
+    "Manager",
+    "HyperlinkBase",
+}
+
+_DOCX_CUSTOM_PROP_VTYPES = {
+    "lpwstr",
+    "lpstr",
+    "bstr",
+}
+
+_COVER_PAGE_PROPS_NS = "http://schemas.microsoft.com/office/2006/coverPageProps"
+
+_DOCX_INLINE_BOUNDARIES: tuple[tuple[set[str], str], ...] = (
+    (W_NS, "sdt"),
+    (W_NS, "fldSimple"),
+    (W_NS, "hyperlink"),
+    (W_NS, "del"),
+    (MC_NS, "AlternateContent"),
+    (MC_NS, "Choice"),
+    (MC_NS, "Fallback"),
+)
+
+_DOCX_INSTR_PII_HINT_RE = re.compile(r"\bHYPERLINK\b|mailto:|tel:", re.IGNORECASE)
+_CUSTOM_XML_TYPED_SKIP_RE = re.compile(
+    r"^(?:"
+    r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?"
+    r"|\{?[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\}?"
+    r"|true|false"
+    r")$",
     re.IGNORECASE,
 )
 
 
+def _has_element_children(el: etree._Element) -> bool:
+    return any(isinstance(ch.tag, str) for ch in el)
+
+
+def _norm_zip_path(path: str) -> str:
+    cleaned = path.replace("\\", "/").lstrip("/")
+    if not cleaned:
+        return ""
+    norm = posixpath.normpath(cleaned)
+    return "" if norm == "." else norm
+
+
+def _resolve_rel_target(owner_part: str, target: str) -> str:
+    cleaned = target.replace("\\", "/")
+    if cleaned.startswith("/"):
+        return _norm_zip_path(cleaned)
+    owner_dir = posixpath.dirname(_norm_zip_path(owner_part)) if owner_part else ""
+    joined = posixpath.join(owner_dir, cleaned) if owner_dir else cleaned
+    return _norm_zip_path(joined)
+
+
+def _lookup_part(norm_to_orig: dict[str, str], norm_path: str) -> str | None:
+    orig = norm_to_orig.get(norm_path.lower())
+    if orig is not None:
+        return orig
+    unquoted = _norm_zip_path(unquote(norm_path))
+    if unquoted != norm_path:
+        return norm_to_orig.get(unquoted.lower())
+    return None
+
+
+def _rels_path_for(part_path: str) -> str:
+    norm = _norm_zip_path(part_path)
+    if not norm:
+        return "_rels/.rels"
+    dirname = posixpath.dirname(norm)
+    basename = posixpath.basename(norm)
+    return f"{dirname}/_rels/{basename}.rels" if dirname else f"_rels/{basename}.rels"
+
+
+def _iter_rels(raw_xml: bytes) -> list[tuple[str, str]]:
+    """Возвращает пары (type_lower, target) из .rels-файла (без внешних ссылок)."""
+    try:
+        root = _parse_xml(raw_xml)
+    except etree.XMLSyntaxError:
+        return []
+    result: list[tuple[str, str]] = []
+    for el in root.iter():
+        if _split_tag(el.tag)[1] != "Relationship":
+            continue
+        if (el.get("TargetMode") or "").strip().lower() == "external":
+            continue
+        rel_type = (el.get("Type") or "").strip().lower()
+        target = (el.get("Target") or "").strip()
+        if rel_type and target:
+            result.append((rel_type, target))
+    return result
+
+
+def _discover_docx_text_parts(
+    infos: list[zipfile.ZipInfo],
+    raw_parts: dict[str, bytes],
+    norm_to_orig: dict[str, str],
+) -> list[str]:
+    """Находит все текстовые части .docx (документ, колонтитулы, сноски, комментарии).
+
+    Комбинирует разбор .rels, [Content_Types].xml и резервную маску имён, чтобы
+    не пропускать нестандартные имена колонтитулов (header.xml, header_first.xml,
+    подпапки и т.д.).
+    """
+    found: set[str] = set()
+    main_parts: list[str] = []
+
+    def _add_by_norm(norm_path: str, *, is_main: bool = False) -> None:
+        orig = _lookup_part(norm_to_orig, norm_path)
+        if orig is not None:
+            found.add(orig)
+            orig_norm = _norm_zip_path(orig)
+            if is_main and orig_norm not in main_parts:
+                main_parts.append(orig_norm)
+
+    # 1) Корневые связи (_rels/.rels) -> основной документ
+    root_rels = _lookup_part(norm_to_orig, "_rels/.rels")
+    if root_rels is not None:
+        for rel_type, target in _iter_rels(raw_parts[root_rels]):
+            if any(rel_type.endswith(suffix) for suffix in _DOCX_REL_TYPES):
+                resolved = _resolve_rel_target("", target)
+                _add_by_norm(resolved, is_main=rel_type.endswith("/officedocument"))
+
+    if not main_parts and "word/document.xml" in norm_to_orig:
+        main_parts.append("word/document.xml")
+
+    # 2) Связи основного документа (word/_rels/document.xml.rels) -> header/footer/notes/comments
+    for main_norm in main_parts:
+        rels_orig = _lookup_part(norm_to_orig, _rels_path_for(main_norm))
+        if rels_orig is None:
+            continue
+        for rel_type, target in _iter_rels(raw_parts[rels_orig]):
+            if any(rel_type.endswith(suffix) for suffix in _DOCX_REL_TYPES):
+                resolved = _resolve_rel_target(main_norm, target)
+                _add_by_norm(resolved)
+
+    # 3) [Content_Types].xml -> Override с типами document/header/footer/notes/comments
+    ct_orig = _lookup_part(norm_to_orig, "[Content_Types].xml")
+    if ct_orig is not None:
+        try:
+            ct_root = _parse_xml(raw_parts[ct_orig])
+        except etree.XMLSyntaxError:
+            ct_root = None
+        if ct_root is not None:
+            for el in ct_root.iter():
+                if _split_tag(el.tag)[1] != "Override":
+                    continue
+                ctype = (el.get("ContentType") or "").strip().lower()
+                part_name = (el.get("PartName") or "").strip()
+                if ctype in _DOCX_CONTENT_TYPES and part_name:
+                    _add_by_norm(_norm_zip_path(part_name))
+
+    # 4) Резервная маска имён (для минимальных архивов без .rels / [Content_Types].xml)
+    for info in infos:
+        norm = _norm_zip_path(info.filename)
+        if _DOCX_TEXT_PART_RE.match(norm):
+            found.add(info.filename)
+
+    return [info.filename for info in infos if info.filename in found]
+
+
+def _discover_docx_bound_custom_xml_parts(
+    infos: list[zipfile.ZipInfo],
+    raw_parts: dict[str, bytes],
+    norm_to_orig: dict[str, str],
+    bound_store_ids: set[str],
+    parsed_parts: dict[str, etree._Element],
+) -> list[str]:
+    """Находит части customXml/*.xml, привязанные через <w:dataBinding> или coverPageProps."""
+    selected: set[str] = set()
+
+    for info in infos:
+        norm = _norm_zip_path(info.filename)
+        lower = norm.lower()
+        if not lower.startswith("customxml/") or not lower.endswith(".xml"):
+            continue
+        if "/_rels/" in lower or posixpath.basename(lower).startswith("itemprops"):
+            continue
+
+        matched = False
+        if bound_store_ids:
+            rels_orig = _lookup_part(norm_to_orig, _rels_path_for(norm))
+            if rels_orig is not None:
+                for rel_type, target in _iter_rels(raw_parts[rels_orig]):
+                    if not rel_type.endswith("/customxmlprops"):
+                        continue
+                    props_norm = _resolve_rel_target(norm, target)
+                    props_orig = _lookup_part(norm_to_orig, props_norm)
+                    if props_orig is None:
+                        continue
+                    try:
+                        props_root = _parse_xml(raw_parts[props_orig])
+                    except etree.XMLSyntaxError:
+                        continue
+                    for k, v in props_root.attrib.items():
+                        if _split_tag(k)[1] == "itemID" and v and v.strip().lower() in bound_store_ids:
+                            matched = True
+                            break
+                    if matched:
+                        break
+
+        if not matched:
+            try:
+                root = _parse_xml(raw_parts[info.filename])
+            except etree.XMLSyntaxError:
+                continue
+            if _split_tag(root.tag)[0] == _COVER_PAGE_PROPS_NS:
+                parsed_parts[info.filename] = root
+                matched = True
+
+        if matched:
+            selected.add(info.filename)
+
+    return [info.filename for info in infos if info.filename in selected]
+
+
+def _find_w_attr(el: etree._Element, local_name: str) -> tuple[str, str] | None:
+    for k, v in el.attrib.items():
+        a_ns, a_local = _split_tag(k)
+        if a_local == local_name and (a_ns in W_NS or not a_ns) and v and v.strip():
+            return k, v
+    return None
+
+
 def process_docx(data: bytes, transform: BatchTransform) -> bytes:
-    """Обработка .docx: абзацы, таблицы, колонтитулы, сноски, комментарии, надписи."""
+    """Обработка .docx: абзацы, таблицы, колонтитулы, водяные знаки, сноски, комментарии, надписи, ссылки и свойства."""
     with _open_zip(data) as zin:
         infos = zin.infolist()
         raw_parts = {info.filename: zin.read(info.filename) for info in infos}
 
-    parsed_parts: dict[str, etree._Element] = {}
-    # Каждый элемент: (part_name, [text_elements], original_joined_text)
-    targets: list[tuple[str, list[etree._Element], str]] = []
+    norm_to_orig = {_norm_zip_path(info.filename).lower(): info.filename for info in infos}
+    text_part_names = _discover_docx_text_parts(infos, raw_parts, norm_to_orig)
 
-    for name, content in raw_parts.items():
-        if not _DOCX_TEXT_PART_RE.match(name):
-            continue
+    parsed_parts: dict[str, etree._Element] = {}
+    # Каждый элемент: (part_name, kind, nodes, attr_name, original_text)
+    targets: list[tuple[str, str, list[etree._Element], str | None, str]] = []
+    bound_store_ids: set[str] = set()
+
+    for name in text_part_names:
         try:
-            root = _parse_xml(content)
+            root = _parse_xml(raw_parts[name])
         except etree.XMLSyntaxError:
             continue
         parsed_parts[name] = root
 
-        # 1) Обычные абзацы Word (<w:p>) и надписи DrawingML (<a:p>)
+        # 1) Обычные абзацы Word (<w:p>), удалённый текст (<w:del>), надписи DrawingML (<a:p>),
+        #    водяные знаки/WordArt VML (<v:textpath>), гиперссылки, поля и привязки (<w:dataBinding>)
         for el in root.iter():
             ns, local = _split_tag(el.tag)
             if ns in W_NS and local == "p":
-                for t_nodes in _text_groups(el, W_NS, "t", stop_tag=(W_NS, "p"), breaks={"tab", "ptab", "br", "cr"}):
-                    joined = "".join(n.text or "" for n in t_nodes)
+                for nodes in _text_groups(
+                    el,
+                    W_NS,
+                    "t",
+                    stop_tag=(W_NS, "p"),
+                    breaks={"tab", "ptab", "br", "cr", "fldChar"},
+                    inline_tags={"noBreakHyphen"},
+                    boundary_tags=_DOCX_INLINE_BOUNDARIES,
+                ):
+                    if not any(_split_tag(n.tag)[1] == "t" for n in nodes):
+                        continue
+                    joined = "".join(
+                        "-" if _split_tag(n.tag)[1] == "noBreakHyphen" else (n.text or "")
+                        for n in nodes
+                    )
                     if joined.strip():
-                        targets.append((name, t_nodes, joined))
+                        targets.append((name, "w_group", nodes, None, joined))
+            elif ns in W_NS and local == "del":
+                for nodes in _text_groups(
+                    el,
+                    W_NS,
+                    "delText",
+                    stop_tag=(W_NS, "p"),
+                    breaks={"tab", "ptab", "br", "cr", "fldChar"},
+                    inline_tags={"noBreakHyphen"},
+                    boundary_tags=_DOCX_INLINE_BOUNDARIES,
+                ):
+                    if not any(_split_tag(n.tag)[1] == "delText" for n in nodes):
+                        continue
+                    joined = "".join(
+                        "-" if _split_tag(n.tag)[1] == "noBreakHyphen" else (n.text or "")
+                        for n in nodes
+                    )
+                    if joined.strip():
+                        targets.append((name, "w_group", nodes, None, joined))
+                author = _find_w_attr(el, "author")
+                if author is not None:
+                    targets.append((name, "attr", [el], author[0], author[1]))
+            elif ns in W_NS and local in {"ins", "comment"}:
+                author = _find_w_attr(el, "author")
+                if author is not None:
+                    targets.append((name, "attr", [el], author[0], author[1]))
+            elif ns in W_NS and local == "hyperlink":
+                tooltip = _find_w_attr(el, "tooltip")
+                if tooltip is not None:
+                    targets.append((name, "attr", [el], tooltip[0], tooltip[1]))
+            elif ns in W_NS and local == "fldSimple":
+                instr = _find_w_attr(el, "instr")
+                if instr is not None and _DOCX_INSTR_PII_HINT_RE.search(instr[1]):
+                    targets.append((name, "attr", [el], instr[0], instr[1]))
+            elif ns in W_NS and local == "instrText":
+                if el.text and el.text.strip() and _DOCX_INSTR_PII_HINT_RE.search(el.text):
+                    targets.append((name, "w_group", [el], None, el.text))
             elif ns in A_NS and local == "p":
                 for t_nodes in _text_groups(el, A_NS, "t", stop_tag=(A_NS, "p"), breaks={"br"}):
                     joined = "".join(n.text or "" for n in t_nodes)
                     if joined.strip():
-                        targets.append((name, t_nodes, joined))
+                        targets.append((name, "a_group", t_nodes, None, joined))
+            elif ns in V_NS and local == "textpath":
+                val = el.get("string")
+                if val and val.strip():
+                    targets.append((name, "attr", [el], "string", val))
+            elif ns in W_NS and local == "dataBinding":
+                for k, v in el.attrib.items():
+                    if _split_tag(k)[1] == "storeItemID" and v and v.strip():
+                        bound_store_ids.add(v.strip().lower())
+
+        # 1б) Внешние гиперссылки (mailto:, tel:, URL) в .rels соответствующей части (вкл. колонтитулы)
+        rels_orig = _lookup_part(norm_to_orig, _rels_path_for(name))
+        if rels_orig is not None and rels_orig not in parsed_parts:
+            try:
+                rels_root = _parse_xml(raw_parts[rels_orig])
+            except etree.XMLSyntaxError:
+                rels_root = None
+            if rels_root is not None:
+                parsed_parts[rels_orig] = rels_root
+                for rel_el in rels_root.iter():
+                    if _split_tag(rel_el.tag)[1] != "Relationship":
+                        continue
+                    if (rel_el.get("TargetMode") or "").strip().lower() != "external":
+                        continue
+                    rel_type = (rel_el.get("Type") or "").strip().lower()
+                    target_val = rel_el.get("Target") or ""
+                    if rel_type.endswith("/hyperlink") and target_val.strip():
+                        targets.append((rels_orig, "attr", [rel_el], "Target", target_val))
+
+    # 2) Свойства документа (docProps/*) — используются в полях и элементах управления колонтитулов
+    prop_specs = (
+        ("docprops/core.xml", _DOCX_CORE_PROP_TAGS),
+        ("docprops/app.xml", _DOCX_APP_PROP_TAGS),
+        ("docprops/custom.xml", _DOCX_CUSTOM_PROP_VTYPES),
+    )
+    for norm_prop, allowed_tags in prop_specs:
+        orig = _lookup_part(norm_to_orig, norm_prop)
+        if orig is None:
+            continue
+        try:
+            root = _parse_xml(raw_parts[orig])
+        except etree.XMLSyntaxError:
+            continue
+        parsed_parts[orig] = root
+        for el in root.iter():
+            if not _has_element_children(el) and _split_tag(el.tag)[1] in allowed_tags and el.text and el.text.strip():
+                targets.append((orig, "plain", [el], None, el.text))
+
+    # 3) Привязанные customXml-хранилища (<w:dataBinding> и coverPageProps)
+    for orig in _discover_docx_bound_custom_xml_parts(
+        infos, raw_parts, norm_to_orig, bound_store_ids, parsed_parts
+    ):
+        root = parsed_parts.get(orig)
+        if root is None:
+            try:
+                root = _parse_xml(raw_parts[orig])
+            except etree.XMLSyntaxError:
+                continue
+            parsed_parts[orig] = root
+        for el in root.iter():
+            if not _has_element_children(el) and el.text and el.text.strip():
+                if _CUSTOM_XML_TYPED_SKIP_RE.match(el.text.strip()):
+                    continue
+                targets.append((orig, "plain", [el], None, el.text))
 
     if not targets:
         return data
 
-    texts = [item[2] for item in targets]
+    texts = [item[4] for item in targets]
     transformed = transform(texts)
     if len(transformed) != len(texts):
         raise FormatError("Внутренняя ошибка: число абзацев DOCX после обработки не совпало.")
 
     changed_parts: set[str] = set()
-    for (part_name, t_nodes, old_text), new_text in zip(targets, transformed, strict=True):
+    for (part_name, kind, nodes, attr_name, old_text), new_text in zip(targets, transformed, strict=True):
         if new_text == old_text:
             continue
-        _set_xml_text(t_nodes[0], new_text)
-        for extra in t_nodes[1:]:
-            _set_xml_text(extra, "")
+        if kind == "attr" and attr_name is not None:
+            nodes[0].set(attr_name, new_text)
+        elif kind == "plain":
+            nodes[0].text = new_text
+        elif kind == "w_group":
+            t_nodes = [n for n in nodes if _split_tag(n.tag)[1] in {"t", "delText", "instrText"}]
+            _set_xml_text(t_nodes[0], new_text)
+            for extra in t_nodes[1:]:
+                _set_xml_text(extra, "")
+            for node in nodes:
+                if _split_tag(node.tag)[1] == "noBreakHyphen":
+                    parent = node.getparent()
+                    if parent is not None:
+                        parent.remove(node)
+        else:
+            _set_xml_text(nodes[0], new_text)
+            for extra in nodes[1:]:
+                _set_xml_text(extra, "")
         changed_parts.add(part_name)
 
     return _rewrite_zip(data, infos, raw_parts, parsed_parts, changed_parts)
@@ -272,12 +662,17 @@ def _text_groups(
     *,
     stop_tag: tuple[set[str], str],
     breaks: set[str],
+    inline_tags: set[str] | None = None,
+    boundary_tags: tuple[tuple[set[str], str], ...] = (),
 ) -> list[list[etree._Element]]:
-    """Собирает группы текстовых узлов внутри *container*, разделённые табами/переносами.
+    """Собирает группы текстовых узлов внутри *container*, разделённые табами/переносами/полями.
 
-    Не заходит во вложенные контейнеры того же типа (например, абзацы внутри надписей).
+    Не заходит во вложенные контейнеры того же типа (например, абзацы внутри надписей),
+    а на границах inline-контейнеров (`w:sdt`, `w:fldSimple`, `w:hyperlink`, `mc:AlternateContent`)
+    разделяет группы без потери их содержимого.
     """
     stop_ns, stop_local = stop_tag
+    inline = inline_tags or set()
     groups: list[list[etree._Element]] = []
     current: list[etree._Element] = []
 
@@ -287,6 +682,9 @@ def _text_groups(
             groups.append(current)
             current = []
 
+    def _is_boundary(ns: str, local: str) -> bool:
+        return any(ns in b_ns and local == b_local for b_ns, b_local in boundary_tags)
+
     def _walk(parent: etree._Element) -> None:
         for child in parent:
             c_ns, c_local = _split_tag(child.tag)
@@ -295,7 +693,12 @@ def _text_groups(
             if c_ns in target_ns and c_local in breaks:
                 _flush()
                 continue
-            if c_ns in target_ns and c_local == target_local:
+            if _is_boundary(c_ns, c_local):
+                _flush()
+                _walk(child)
+                _flush()
+                continue
+            if c_ns in target_ns and (c_local == target_local or c_local in inline):
                 current.append(child)
             else:
                 _walk(child)
