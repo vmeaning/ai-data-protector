@@ -10,9 +10,16 @@ import threading
 import tkinter as tk
 from datetime import datetime
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
-from .engine import EngineUnavailableError, PiiGuardEngine
+from .custom_rules import (
+    CustomReplaceConfig,
+    CustomReplaceEngine,
+    CustomSetStore,
+    format_phrases_text,
+    parse_phrases_text,
+)
+from .engine import EngineUnavailableError, PiiEngine, PiiGuardEngine
 from .formats import FormatError
 from .mapping import (
     IMAGE_EXTENSIONS,
@@ -83,7 +90,14 @@ def _format_size(size: int) -> str:
 class _ActionDialog(tk.Toplevel):
     """Модальный диалог выбора действия для выбранного файла."""
 
-    def __init__(self, parent: tk.Misc, file_path: Path, auto_mapping: Path | None) -> None:
+    def __init__(
+        self,
+        parent: tk.Misc,
+        file_path: Path,
+        auto_mapping: Path | None,
+        *,
+        mode_summary: str | None = None,
+    ) -> None:
         super().__init__(parent)
         self.title("Выберите действие")
         self.resizable(False, False)
@@ -96,7 +110,11 @@ class _ActionDialog(tk.Toplevel):
         frame.pack(fill="both", expand=True)
 
         ttk.Label(frame, text=f"Файл: {file_path.name}", font=("", 10, "bold")).pack(anchor="w")
-        ttk.Label(frame, text=f"Папка: {file_path.parent}", foreground="#555").pack(anchor="w", pady=(2, 10))
+        ttk.Label(frame, text=f"Папка: {file_path.parent}", foreground="#555").pack(anchor="w", pady=(2, 6))
+        if mode_summary:
+            ttk.Label(frame, text=mode_summary, foreground="#2b5b84", justify="left", wraplength=440).pack(
+                anchor="w", pady=(0, 8)
+            )
 
         if is_image_file(file_path):
             msg = (
@@ -198,6 +216,7 @@ class _BatchActionDialog(tk.Toplevel):
         *,
         files: list[Path] | None = None,
         folder: Path | None = None,
+        mode_summary: str | None = None,
     ) -> None:
         super().__init__(parent)
         self.title("Массовая обработка")
@@ -219,10 +238,10 @@ class _BatchActionDialog(tk.Toplevel):
 
         if folder is not None:
             ttk.Label(frame, text=f"Папка: {folder.name}", font=("", 10, "bold")).pack(anchor="w")
-            ttk.Label(frame, text=str(folder), foreground="#555").pack(anchor="w", pady=(2, 10))
+            ttk.Label(frame, text=str(folder), foreground="#555").pack(anchor="w", pady=(2, 8))
 
             opts = ttk.Frame(frame)
-            opts.pack(fill="x", pady=(0, 10))
+            opts.pack(fill="x", pady=(0, 8))
 
             self._chk_recursive = ttk.Checkbutton(
                 opts,
@@ -252,12 +271,17 @@ class _BatchActionDialog(tk.Toplevel):
                 parents = {p.parent for p in self._fixed_files}
                 if len(parents) == 1:
                     ttk.Label(frame, text=f"Папка: {next(iter(parents))}", foreground="#555").pack(
-                        anchor="w", pady=(2, 10)
+                        anchor="w", pady=(2, 8)
                     )
                 else:
                     ttk.Label(frame, text=f"Папок: {len(parents)}", foreground="#555").pack(
-                        anchor="w", pady=(2, 10)
+                        anchor="w", pady=(2, 8)
                     )
+
+        if mode_summary:
+            ttk.Label(frame, text=mode_summary, foreground="#2b5b84", justify="left", wraplength=460).pack(
+                anchor="w", pady=(0, 8)
+            )
 
         ttk.Label(frame, textvariable=self._summary_var, justify="left", wraplength=460).pack(
             anchor="w", pady=(0, 14)
@@ -358,6 +382,276 @@ class _BatchActionDialog(tk.Toplevel):
         self.destroy()
 
 
+class _CustomRulesDialog(tk.Toplevel):
+    """Модальный диалог настройки «Своих замен» и управления сохранёнными наборами."""
+
+    _NO_SET_LABEL = "— не выбран —"
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        store: CustomSetStore,
+        current_config: CustomReplaceConfig,
+    ) -> None:
+        super().__init__(parent)
+        self.title("Свои замены")
+        self.minsize(520, 460)
+        self.geometry("560x500")
+        self.transient(parent)
+        self.grab_set()
+
+        self._store = store
+        self.result: CustomReplaceConfig | None = None
+
+        self._set_var = tk.StringVar()
+        self._count_var = tk.StringVar()
+        self._short_warn_var = tk.StringVar()
+        self._only_custom_var = tk.BooleanVar(value=current_config.only_custom)
+        self._whole_words_var = tk.BooleanVar(value=current_config.whole_words)
+        self._case_sensitive_var = tk.BooleanVar(value=current_config.case_sensitive)
+        self._normalize_quotes_var = tk.BooleanVar(value=current_config.normalize_quotes)
+
+        frame = ttk.Frame(self, padding=14)
+        frame.pack(fill="both", expand=True)
+
+        # Строка управления сохранёнными наборами
+        set_row = ttk.Frame(frame)
+        set_row.pack(fill="x", pady=(0, 10))
+
+        ttk.Label(set_row, text="Набор:").pack(side="left", padx=(0, 6))
+        self._set_combo = ttk.Combobox(set_row, textvariable=self._set_var, state="readonly", width=24)
+        self._set_combo.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        self._set_combo.bind("<<ComboboxSelected>>", self._on_set_selected)
+
+        self._btn_save = ttk.Button(set_row, text="Сохранить", command=self._save_current_set)
+        self._btn_save.pack(side="left", padx=(0, 4))
+
+        self._btn_save_as = ttk.Button(set_row, text="Сохранить как…", command=self._save_set_as)
+        self._btn_save_as.pack(side="left", padx=(0, 4))
+
+        self._btn_delete = ttk.Button(set_row, text="Удалить", command=self._delete_selected_set)
+        self._btn_delete.pack(side="left")
+
+        # Поле ввода слов и фраз
+        hdr_row = ttk.Frame(frame)
+        hdr_row.pack(fill="x", pady=(0, 4))
+        ttk.Label(
+            hdr_row,
+            text="Слова и фразы для замены (по одной в строке, ищутся буквально):",
+        ).pack(side="left")
+        ttk.Label(hdr_row, textvariable=self._count_var, foreground="#555").pack(side="right")
+
+        text_frame = ttk.Frame(frame)
+        text_frame.pack(fill="both", expand=True)
+
+        self._text = tk.Text(text_frame, height=10, wrap="word", font=("Consolas", 10))
+        yscroll = ttk.Scrollbar(text_frame, orient="vertical", command=self._text.yview)
+        self._text.configure(yscrollcommand=yscroll.set)
+        self._text.pack(side="left", fill="both", expand=True)
+        yscroll.pack(side="right", fill="y")
+        self._text.bind("<KeyRelease>", self._on_text_changed)
+
+        ttk.Label(frame, textvariable=self._short_warn_var, foreground="#9a6700").pack(
+            anchor="w", pady=(4, 6)
+        )
+
+        # Параметры поиска
+        opts = ttk.LabelFrame(frame, text="Параметры", padding=10)
+        opts.pack(fill="x", pady=(0, 12))
+
+        ttk.Checkbutton(
+            opts,
+            text="Заменять только эти фразы (отключить pii-guard)",
+            variable=self._only_custom_var,
+        ).pack(anchor="w", pady=(0, 4))
+        ttk.Checkbutton(
+            opts,
+            text="Искать только целые слова",
+            variable=self._whole_words_var,
+        ).pack(anchor="w", pady=(0, 4))
+        ttk.Checkbutton(
+            opts,
+            text="Учитывать регистр",
+            variable=self._case_sensitive_var,
+        ).pack(anchor="w", pady=(0, 4))
+        ttk.Checkbutton(
+            opts,
+            text='Не различать разные типы кавычек (« = ")',
+            variable=self._normalize_quotes_var,
+        ).pack(anchor="w")
+
+        # Нижние кнопки
+        btns = ttk.Frame(frame)
+        btns.pack(fill="x")
+
+        ttk.Button(btns, text="Применить", command=self._apply).pack(side="left", padx=(0, 8))
+        ttk.Button(btns, text="Очистить", command=self._clear_all).pack(side="left")
+        ttk.Button(btns, text="Отмена", command=self._cancel).pack(side="right")
+
+        self._text.insert("1.0", format_phrases_text(current_config.phrases))
+        self._refresh_sets_combo(select_name=current_config.active_set_name)
+        self._on_text_changed()
+
+        self.bind("<Escape>", lambda _e: self._cancel())
+        self.protocol("WM_DELETE_WINDOW", self._cancel)
+        self._center_over(parent)
+        self._text.focus_set()
+
+    def _center_over(self, parent: tk.Misc) -> None:
+        self.update_idletasks()
+        pw = parent.winfo_width()
+        ph = parent.winfo_height()
+        px = parent.winfo_rootx()
+        py = parent.winfo_rooty()
+        w = self.winfo_width()
+        h = self.winfo_height()
+        x = max(0, px + (pw - w) // 2)
+        y = max(0, py + (ph - h) // 2)
+        self.geometry(f"+{x}+{y}")
+
+    def _selected_set_name(self) -> str | None:
+        val = self._set_var.get().strip()
+        if not val or val == self._NO_SET_LABEL:
+            return None
+        return val
+
+    def _refresh_sets_combo(self, *, select_name: str | None = None) -> None:
+        names = self._store.list_names()
+        self._set_combo.configure(values=[self._NO_SET_LABEL, *names])
+        if select_name and select_name in names:
+            self._set_var.set(select_name)
+        else:
+            self._set_var.set(self._NO_SET_LABEL)
+        has_sel = self._selected_set_name() is not None
+        self._btn_delete.configure(state="normal" if has_sel else "disabled")
+
+    def _read_config(self) -> CustomReplaceConfig:
+        raw = self._text.get("1.0", "end-1c")
+        phrases = parse_phrases_text(raw)
+        return CustomReplaceConfig(
+            phrases=phrases,
+            only_custom=bool(self._only_custom_var.get()),
+            whole_words=bool(self._whole_words_var.get()),
+            case_sensitive=bool(self._case_sensitive_var.get()),
+            normalize_quotes=bool(self._normalize_quotes_var.get()),
+            active_set_name=self._selected_set_name(),
+        )
+
+    def _on_text_changed(self, _event=None) -> None:
+        phrases = parse_phrases_text(self._text.get("1.0", "end-1c"))
+        self._count_var.set(f"Фраз: {len(phrases)}")
+        short = [p for p in phrases if len(p) <= 2]
+        if short:
+            self._short_warn_var.set(
+                "Внимание: короткие фразы (1–2 символа) могут давать лишние срабатывания."
+            )
+        else:
+            self._short_warn_var.set("")
+
+    def _on_set_selected(self, _event=None) -> None:
+        name = self._selected_set_name()
+        self._btn_delete.configure(state="normal" if name is not None else "disabled")
+        if name is None:
+            return
+        cfg = self._store.get_set(name)
+        if cfg is None:
+            return
+        self._text.delete("1.0", "end")
+        self._text.insert("1.0", format_phrases_text(cfg.phrases))
+        self._only_custom_var.set(cfg.only_custom)
+        self._whole_words_var.set(cfg.whole_words)
+        self._case_sensitive_var.set(cfg.case_sensitive)
+        self._normalize_quotes_var.set(cfg.normalize_quotes)
+        self._on_text_changed()
+
+    def _save_current_set(self) -> None:
+        name = self._selected_set_name()
+        if name is None:
+            self._save_set_as()
+            return
+        cfg = self._read_config()
+        try:
+            self._store.save_set(name, cfg)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("Ошибка сохранения", str(exc), parent=self)
+            return
+        self._refresh_sets_combo(select_name=name)
+        messagebox.showinfo("Набор сохранён", f"Набор «{name}» обновлён.", parent=self)
+
+    def _save_set_as(self) -> None:
+        initial = self._selected_set_name() or ""
+        name = simpledialog.askstring(
+            "Сохранить набор",
+            "Введите название набора «Своих замен»:",
+            initialvalue=initial,
+            parent=self,
+        )
+        if name is None:
+            return
+        clean = name.strip()
+        if not clean or clean == self._NO_SET_LABEL:
+            messagebox.showwarning("Некорректное название", "Введите другое название набора.", parent=self)
+            return
+        if self._store.get_set(clean) is not None and clean != initial:
+            if not messagebox.askyesno(
+                "Перезаписать набор?",
+                f"Набор «{clean}» уже существует. Перезаписать его?",
+                parent=self,
+            ):
+                return
+        cfg = self._read_config()
+        try:
+            self._store.save_set(clean, cfg)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("Ошибка сохранения", str(exc), parent=self)
+            return
+        self._refresh_sets_combo(select_name=clean)
+
+    def _delete_selected_set(self) -> None:
+        name = self._selected_set_name()
+        if name is None:
+            return
+        if not messagebox.askyesno(
+            "Удалить набор?",
+            f"Удалить сохранённый набор «{name}»?",
+            parent=self,
+        ):
+            return
+        try:
+            self._store.delete_set(name)
+        except OSError as exc:
+            messagebox.showerror("Ошибка удаления", str(exc), parent=self)
+            return
+        self._refresh_sets_combo(select_name=None)
+
+    def _clear_all(self) -> None:
+        self._text.delete("1.0", "end")
+        self._only_custom_var.set(False)
+        self._refresh_sets_combo(select_name=None)
+        self._on_text_changed()
+
+    def _apply(self) -> None:
+        cfg = self._read_config()
+        if cfg.only_custom and not cfg.has_phrases:
+            messagebox.showwarning(
+                "Список фраз пуст",
+                "Включена настройка «Заменять только эти фразы», но список фраз пуст.\n"
+                "Добавьте хотя бы одну фразу или снимите галочку.",
+                parent=self,
+            )
+            return
+        try:
+            self._store.set_last_config(cfg)
+        except OSError:
+            pass
+        self.result = cfg
+        self.destroy()
+
+    def _cancel(self) -> None:
+        self.result = None
+        self.destroy()
+
+
 class PiiProtectorApp(tk.Tk):
     def __init__(self, initial_path: Path | None = None) -> None:
         super().__init__()
@@ -385,6 +679,9 @@ class PiiProtectorApp(tk.Tk):
         self._batch_total = 0
         self._batch_current_name = ""
 
+        self._custom_store = CustomSetStore()
+        self._custom_config = self._custom_store.last_config
+
         has_ner_deps = (
             importlib.util.find_spec("torch") is not None
             and importlib.util.find_spec("transformers") is not None
@@ -397,6 +694,7 @@ class PiiProtectorApp(tk.Tk):
         )
 
         self._build_ui()
+        self._sync_custom_controls()
         self._sync_drive_selector()
         self._refresh_listing()
 
@@ -474,9 +772,9 @@ class PiiProtectorApp(tk.Tk):
         self._tree.bind("<Return>", self._on_tree_activate)
         self._tree.bind("<<TreeviewSelect>>", self._on_tree_select)
 
-        # Панель действий и настроек
+        # Панель действий
         controls = ttk.Frame(root)
-        controls.pack(fill="x", pady=(8, 6))
+        controls.pack(fill="x", pady=(8, 4))
 
         self._btn_process = ttk.Button(
             controls, text="Обработать файлы", command=self._process_selected, state="disabled"
@@ -499,12 +797,21 @@ class PiiProtectorApp(tk.Tk):
         self._btn_open_dir = ttk.Button(controls, text="Открыть папку", command=self._open_current_dir)
         self._btn_open_dir.pack(side="left")
 
+        # Панель настроек обезличивания
+        settings_row = ttk.Frame(root)
+        settings_row.pack(fill="x", pady=(0, 6))
+
         self._chk_ner = ttk.Checkbutton(
-            controls,
+            settings_row,
             text="NER-модель (ФИО, адреса, телефоны, URL)",
             variable=self._use_ner_var,
         )
-        self._chk_ner.pack(side="right")
+        self._chk_ner.pack(side="left")
+
+        self._btn_custom = ttk.Button(
+            settings_row, text="⚙ Свои замены", command=self._open_custom_rules
+        )
+        self._btn_custom.pack(side="right")
 
         # Прогресс и статус
         status_row = ttk.Frame(root)
@@ -715,8 +1022,53 @@ class PiiProtectorApp(tk.Tk):
             return
         self._handle_selected_folder(dirs[0])
 
+    def _open_custom_rules(self) -> None:
+        if self._busy:
+            return
+        dialog = _CustomRulesDialog(self, self._custom_store, self._custom_config)
+        self.wait_window(dialog)
+        if dialog.result is not None:
+            self._custom_config = dialog.result
+            self._sync_custom_controls()
+            self._log_message(self._current_mode_summary() or "Свои замены очищены (используется только pii-guard).")
+        elif (
+            self._custom_config.active_set_name
+            and self._custom_store.get_set(self._custom_config.active_set_name) is None
+        ):
+            self._custom_config = CustomReplaceConfig(
+                phrases=self._custom_config.phrases,
+                only_custom=self._custom_config.only_custom,
+                whole_words=self._custom_config.whole_words,
+                case_sensitive=self._custom_config.case_sensitive,
+                normalize_quotes=self._custom_config.normalize_quotes,
+                active_set_name=None,
+            )
+            self._sync_custom_controls()
+
+    def _sync_custom_controls(self) -> None:
+        cfg = self._custom_config
+        if cfg.only_custom:
+            label = f"⚙ Свои замены ({len(cfg.phrases)}) · только они"
+        elif cfg.has_phrases:
+            label = f"⚙ Свои замены ({len(cfg.phrases)})"
+        else:
+            label = "⚙ Свои замены"
+        self._btn_custom.configure(text=label)
+        self._chk_ner.configure(state="disabled" if (self._busy or cfg.only_custom) else "normal")
+
+    def _current_mode_summary(self) -> str | None:
+        cfg = self._custom_config
+        if cfg.only_custom:
+            set_hint = f", набор «{cfg.active_set_name}»" if cfg.active_set_name else ""
+            return f"Режим: только свои замены ({len(cfg.phrases)} фр.{set_hint}, pii-guard отключён)"
+        if cfg.has_phrases:
+            base = "NER + правила" if self._use_ner_var.get() else "только правила"
+            set_hint = f", набор «{cfg.active_set_name}»" if cfg.active_set_name else ""
+            return f"Режим: pii-guard ({base}) + свои замены ({len(cfg.phrases)} фр.{set_hint})"
+        return None
+
     def _handle_selected_files(self, files: list[Path]) -> None:
-        dialog = _BatchActionDialog(self, files=files)
+        dialog = _BatchActionDialog(self, files=files, mode_summary=self._current_mode_summary())
         self.wait_window(dialog)
         if dialog.choice == "anonymize":
             self._run_batch_anonymize(dialog.selected_files)
@@ -724,7 +1076,7 @@ class PiiProtectorApp(tk.Tk):
             self._run_batch_recover(dialog.selected_files)
 
     def _handle_selected_folder(self, folder: Path) -> None:
-        dialog = _BatchActionDialog(self, folder=folder)
+        dialog = _BatchActionDialog(self, folder=folder, mode_summary=self._current_mode_summary())
         self.wait_window(dialog)
         if dialog.choice == "anonymize":
             self._run_batch_anonymize(dialog.selected_files)
@@ -743,7 +1095,12 @@ class PiiProtectorApp(tk.Tk):
             return
 
         auto_mapping = None if is_export_only_file(file_path) else find_mapping_for(file_path)
-        dialog = _ActionDialog(self, file_path, auto_mapping)
+        dialog = _ActionDialog(
+            self,
+            file_path,
+            auto_mapping,
+            mode_summary=self._current_mode_summary(),
+        )
         self.wait_window(dialog)
         choice = dialog.choice
 
@@ -774,6 +1131,15 @@ class PiiProtectorApp(tk.Tk):
             self._engine_ner_setting = want_ner
         return self._engine
 
+    def _build_anonymize_engine(self, cfg: CustomReplaceConfig) -> tuple[PiiEngine, bool]:
+        """Возвращает (engine, needs_model_load) с учётом настроек «Своих замен»."""
+        if cfg.only_custom:
+            return CustomReplaceEngine(None, cfg), False
+        base = self._get_engine()
+        if cfg.has_phrases:
+            return CustomReplaceEngine(base, cfg), not base.is_loaded
+        return base, not base.is_loaded
+
     def _get_recover_engine(self) -> PiiGuardEngine:
         """Для восстановления NER-модель не нужна: используем уже загруженный движок или лёгкий без NER."""
         if self._engine is not None and self._engine.is_loaded:
@@ -796,10 +1162,11 @@ class PiiProtectorApp(tk.Tk):
             self._btn_dir,
             self._btn_file,
             self._btn_refresh,
-            self._chk_ner,
+            self._btn_custom,
             self._dir_entry,
         ):
             widget.configure(state=state)
+        self._chk_ner.configure(state="disabled" if (busy or self._custom_config.only_custom) else "normal")
         if self._drive_combo is not None:
             self._drive_combo.configure(state="disabled" if busy else "readonly")
         self._btn_cancel.configure(state="normal" if (busy and cancellable) else "disabled")
@@ -847,9 +1214,18 @@ class PiiProtectorApp(tk.Tk):
         self._safe_after(_apply)
 
     def _run_anonymize(self, file_path: Path) -> None:
-        engine = self._get_engine()
+        cfg = self._custom_config
+        if cfg.only_custom and not cfg.has_phrases:
+            messagebox.showwarning(
+                "Список фраз пуст",
+                "Включён режим «только свои замены», но список фраз пуст.\n"
+                "Откройте «⚙ Свои замены» и добавьте фразы или снимите галочку.",
+                parent=self,
+            )
+            return
+        engine, needs_load = self._build_anonymize_engine(cfg)
         ocr_engine = self._get_ocr_engine() if is_export_only_file(file_path) else None
-        load_note = "" if engine.is_loaded else " (первый запуск может занять 5–20 сек на загрузку модели)"
+        load_note = " (первый запуск может занять 5–20 сек на загрузку модели)" if needs_load else ""
         action_label = "Распознавание и обезличивание" if is_image_file(file_path) else "Обезличивание"
         self._set_busy(True, f"{action_label} {file_path.name}…{load_note}")
         self._log_message(f"Старт: {file_path.name}")
@@ -869,13 +1245,22 @@ class PiiProtectorApp(tk.Tk):
             except Exception as exc:  # noqa: BLE001
                 self._safe_after(lambda e=exc: self._on_error("Непредвиденная ошибка", e))
                 return
-            self._safe_after(lambda r=result: self._on_anonymize_done(r))
+            self._safe_after(lambda r=result, c=cfg: self._on_anonymize_done(r, c))
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _on_anonymize_done(self, result: AnonymizeFileResult) -> None:
+    def _on_anonymize_done(
+        self,
+        result: AnonymizeFileResult,
+        custom_cfg: CustomReplaceConfig | None = None,
+    ) -> None:
         self._set_busy(False, f"Готово: {result.output_path.name}")
-        mode_str = "NER + правила" if result.stats.ner_enabled else "только правила"
+        if custom_cfg is not None and custom_cfg.only_custom:
+            mode_str = f"только свои замены ({len(custom_cfg.phrases)} фр.)"
+        else:
+            mode_str = "NER + правила" if result.stats.ner_enabled else "только правила"
+            if custom_cfg is not None and custom_cfg.has_phrases:
+                mode_str += f" + свои замены ({len(custom_cfg.phrases)} фр.)"
         for warn in result.warnings:
             self._log_message(f"ВНИМАНИЕ: {warn}")
 
@@ -1014,6 +1399,16 @@ class PiiProtectorApp(tk.Tk):
         self._safe_after(_apply)
 
     def _run_batch_anonymize(self, files: list[Path]) -> None:
+        cfg = self._custom_config
+        if cfg.only_custom and not cfg.has_phrases:
+            messagebox.showwarning(
+                "Список фраз пуст",
+                "Включён режим «только свои замены», но список фраз пуст.\n"
+                "Откройте «⚙ Свои замены» и добавьте фразы или снимите галочку.",
+                parent=self,
+            )
+            return
+
         ready, _skipped = filter_batch_files(files, action="anonymize")
         if not ready:
             messagebox.showinfo(
@@ -1023,19 +1418,23 @@ class PiiProtectorApp(tk.Tk):
             )
             return
 
-        engine = self._get_engine()
+        engine, needs_load = self._build_anonymize_engine(cfg)
         needs_ocr = any(is_export_only_file(p) for p in ready)
         ocr_engine = self._get_ocr_engine() if needs_ocr else None
         cancel_event = threading.Event()
         self._cancel_event = cancel_event
 
-        load_note = "" if engine.is_loaded else " (инициализация модели…)"
+        load_note = " (инициализация модели…)" if needs_load else ""
         self._set_busy(
             True,
             f"Пакетное обезличивание ({len(ready)} ф.)…{load_note}",
             cancellable=True,
         )
-        self._log_message(f"Старт пакетного обезличивания: {len(ready)} файл(ов)")
+        mode_note = self._current_mode_summary()
+        self._log_message(
+            f"Старт пакетного обезличивания: {len(ready)} файл(ов)"
+            + (f" ({mode_note})" if mode_note else "")
+        )
 
         def _on_item_done(res: AnonymizeFileResult) -> None:
             ocr_tag = ", OCR" if res.ocr_used else ""

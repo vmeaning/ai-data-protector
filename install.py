@@ -24,6 +24,7 @@ HERE = Path(__file__).resolve().parent
 VENV_DIR = HERE / ".venv"
 PII_GUARD_REPO = "git+https://github.com/redmadrobot-rnd/pii-guard.git"
 HF_MODEL_DIRNAME = "models--redmadrobot-rnd--rubert-base-pii-ner"
+APP_PROFILE_DIRNAME = "ai-data-protector"
 RECOMMENDED_PYTHON = "3.12"
 MIN_PY = (3, 10)
 MAX_PY = (3, 12)
@@ -378,6 +379,36 @@ def _remove_path(path: Path) -> None:
         shutil.rmtree(path, onerror=_handle_readonly)
 
 
+def user_profile_dirs(
+    env: dict[str, str] | None = None,
+    home: Path | None = None,
+) -> list[Path]:
+    """Возвращает существующие каталоги с настройками/наборами «Своих замен» в профиле пользователя."""
+    environ = os.environ if env is None else env
+    user_home = Path.home() if home is None else home
+
+    candidates: list[Path] = []
+    if environ.get("APPDATA"):
+        candidates.append(Path(environ["APPDATA"]) / APP_PROFILE_DIRNAME)
+    if environ.get("XDG_CONFIG_HOME"):
+        candidates.append(Path(environ["XDG_CONFIG_HOME"]) / APP_PROFILE_DIRNAME)
+    candidates.append(user_home / ".config" / APP_PROFILE_DIRNAME)
+
+    found: list[Path] = []
+    seen: set[Path] = set()
+    for profile_dir in candidates:
+        if not profile_dir.exists():
+            continue
+        try:
+            key = profile_dir.resolve()
+        except OSError:
+            key = profile_dir
+        if key not in seen:
+            seen.add(key)
+            found.append(profile_dir)
+    return found
+
+
 def find_uninstall_targets(
     project_dir: Path = HERE,
     venv_dir: Path | None = None,
@@ -421,12 +452,13 @@ def _running_from_venv(venv_dir: Path) -> bool:
 def uninstall(
     *,
     auto_yes: bool = False,
+    remove_sets: bool = False,
     project_dir: Path = HERE,
     venv_dir: Path | None = None,
     env: dict[str, str] | None = None,
     home: Path | None = None,
 ) -> int:
-    """Удаляет .venv, веса NER-модели ruBERT, start.bat и egg-info."""
+    """Удаляет .venv, веса NER-модели ruBERT, start.bat, egg-info и опционально наборы «Своих замен»."""
     vdir = (project_dir / ".venv") if venv_dir is None else venv_dir
     if _running_from_venv(vdir):
         py_cmd = "python install.py --uninstall" if sys.platform == "win32" else "python3 install.py --uninstall"
@@ -438,38 +470,84 @@ def uninstall(
         return 2
 
     targets = find_uninstall_targets(project_dir, vdir, env=env, home=home)
+    profile_dirs = user_profile_dirs(env=env, home=home)
     print("=== Удаление окружения и модели AI Data Protector ===")
-    if not targets:
-        print("Удалять нечего: .venv, веса NER-модели и лаунчер не найдены.")
-        return 0
-
-    total_size = 0
-    print("\nБудут удалены:")
-    for label, path in targets:
-        sz = _path_size_bytes(path)
-        total_size += sz
-        print(f"  • {label} ({_fmt_bytes(sz)})\n    {path}")
-    print(f"\nВсего освободится примерно: {_fmt_bytes(total_size)}")
-    print("Исходные файлы утилиты (run.py, install.py, src/) и ваши документы не затрагиваются.")
-
-    confirmed = auto_yes or _ask_yes_no("\nУдалить перечисленные файлы и папки?", default=False, auto_yes=False)
-    if not confirmed:
-        print("Удаление отменено.")
+    if not targets and not profile_dirs:
+        print("Удалять нечего: .venv, веса NER-модели, лаунчер и наборы «Своих замен» не найдены.")
         return 0
 
     errors = 0
-    for label, path in targets:
-        try:
-            _remove_path(path)
-            print(f"  [OK] Удалено: {path}")
-        except OSError as exc:
-            errors += 1
-            print(f"  [X] Не удалось удалить {path}: {exc}", file=sys.stderr)
-            if path == vdir:
-                print(
-                    "      Убедитесь, что окно утилиты AI Data Protector закрыто, и повторите команду.",
-                    file=sys.stderr,
-                )
+    removed_env = False
+    removed_anything = False
+
+    if targets:
+        total_size = 0
+        print("\nБудут удалены:")
+        for label, path in targets:
+            sz = _path_size_bytes(path)
+            total_size += sz
+            print(f"  • {label} ({_fmt_bytes(sz)})\n    {path}")
+        print(f"\nВсего освободится примерно: {_fmt_bytes(total_size)}")
+        print("Исходные файлы утилиты (run.py, install.py, src/) и ваши документы не затрагиваются.")
+
+        confirmed = auto_yes or _ask_yes_no("\nУдалить перечисленные файлы и папки?", default=False, auto_yes=False)
+        if not confirmed:
+            print("Удаление окружения отменено.")
+        else:
+            for _label, path in targets:
+                try:
+                    _remove_path(path)
+                    removed_env = True
+                    removed_anything = True
+                    print(f"  [OK] Удалено: {path}")
+                except OSError as exc:
+                    errors += 1
+                    print(f"  [X] Не удалось удалить {path}: {exc}", file=sys.stderr)
+                    if path == vdir:
+                        print(
+                            "      Убедитесь, что окно утилиты AI Data Protector закрыто, и повторите команду.",
+                            file=sys.stderr,
+                        )
+
+    if profile_dirs:
+        print("\nНайдены сохранённые наборы «Своих замен» в профиле пользователя:")
+        for pdir in profile_dirs:
+            sz = _path_size_bytes(pdir)
+            print(f"  • Настройки и наборы «Своих замен» ({_fmt_bytes(sz)})\n    {pdir}")
+
+        if remove_sets:
+            remove_profile = auto_yes or _ask_yes_no(
+                "Удалить сохранённые наборы «Своих замен» из профиля пользователя?",
+                default=True,
+                auto_yes=False,
+            )
+        elif auto_yes:
+            remove_profile = False
+            print(
+                "Сохранённые наборы «Своих замен» сохранены "
+                "(чтобы удалить их в автоматическом режиме, добавьте флаг --remove-sets)."
+            )
+        else:
+            question = (
+                "Удалить также сохранённые наборы «Своих замен» из профиля пользователя?"
+                if targets
+                else "Удалить сохранённые наборы «Своих замен» из профиля пользователя?"
+            )
+            remove_profile = _ask_yes_no(
+                question,
+                default=False,
+                auto_yes=False,
+            )
+
+        if remove_profile:
+            for pdir in profile_dirs:
+                try:
+                    _remove_path(pdir)
+                    removed_anything = True
+                    print(f"  [OK] Удалено: {pdir}")
+                except OSError as exc:
+                    errors += 1
+                    print(f"  [X] Не удалось удалить {pdir}: {exc}", file=sys.stderr)
 
     custom_model = (os.environ if env is None else env).get("PII_GUARD_NER_MODEL")
     if custom_model:
@@ -479,11 +557,15 @@ def uninstall(
         print(f"\nУдаление завершено с ошибками ({errors}).", file=sys.stderr)
         return 1
 
+    if not removed_anything:
+        return 0
+
     print("\n=== Удаление завершено ===")
-    print("Дополнительно при желании можно очистить общий кэш загруженных пакетов:")
-    if shutil.which("uv"):
-        print("  uv cache clean")
-    print("  pip cache purge")
+    if removed_env:
+        print("Дополнительно при желании можно очистить общий кэш загруженных пакетов:")
+        if shutil.which("uv"):
+            print("  uv cache clean")
+        print("  pip cache purge")
     return 0
 
 
@@ -504,10 +586,15 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="удалить окружение (.venv), pii-guard, веса NER-модели и start.bat",
     )
+    parser.add_argument(
+        "--remove-sets",
+        action="store_true",
+        help="при --uninstall также удалить сохранённые наборы «Своих замен» из профиля пользователя",
+    )
     args = parser.parse_args(argv)
 
     if args.uninstall:
-        return uninstall(auto_yes=args.yes)
+        return uninstall(auto_yes=args.yes, remove_sets=args.remove_sets)
 
     status = probe_venv(VENV_DIR)
     has_git, has_uv, ready = print_diagnostics(status)

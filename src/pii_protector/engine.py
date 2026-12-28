@@ -186,25 +186,36 @@ class PiiGuardEngine:
         mapping: dict[str, str],
         progress: Callable[[int, int], None] | None = None,
     ) -> list[str]:
-        anon = self._ensure_loaded()
         if not texts:
             return []
 
-        # Пропускаем фрагменты, в которых точно нет тегов <PII .../>
+        from .custom_rules import is_custom_tag, restore_custom_tags
+
+        # Сначала точно восстанавливаем теги «Своих замен» (<PII type="CUSTOM" ... />).
+        # Если после этого тегов <PII .../> не осталось, pii-guard вообще не загружается.
+        result = restore_custom_tags(texts, mapping)
+
+        base_mapping = {k: v for k, v in mapping.items() if not is_custom_tag(k)}
+        if not base_mapping:
+            if progress is not None:
+                progress(1, 1)
+            return result
+
+        # Пропускаем фрагменты, в которых точно нет оставшихся тегов <PII .../>
         target_indices: list[int] = [
-            i for i, t in enumerate(texts) if t and _PII_TAG_HINT_RE.search(t)
+            i for i, t in enumerate(result) if t and _PII_TAG_HINT_RE.search(t)
         ]
         if not target_indices:
             if progress is not None:
                 progress(1, 1)
-            return list(texts)
+            return result
 
-        result = list(texts)
+        anon = self._ensure_loaded()
         total = len(target_indices)
         for offset in range(0, total, self._batch_size):
             batch_indices = target_indices[offset : offset + self._batch_size]
-            batch_texts = [texts[i] for i in batch_indices]
-            restored = anon.deanonymize(batch_texts, mapping)
+            batch_texts = [result[i] for i in batch_indices]
+            restored = anon.deanonymize(batch_texts, base_mapping)
             for idx, new_text in zip(batch_indices, restored, strict=True):
                 result[idx] = new_text
             if progress is not None:

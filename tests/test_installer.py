@@ -107,3 +107,36 @@ def test_uninstall_removes_venv_model_launcher_and_keeps_sources(tmp_path: Path,
     rc2 = install.uninstall(auto_yes=True, project_dir=proj, env={}, home=home)
     assert rc2 == 0
     assert "Удалять нечего" in capsys.readouterr().out
+
+
+def test_uninstall_user_profile_sets_optional_and_flag(tmp_path: Path, capsys, monkeypatch):
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    home = tmp_path / "home"
+    appdata = tmp_path / "appdata"
+    sets_dir = appdata / install.APP_PROFILE_DIRNAME
+    sets_dir.mkdir(parents=True)
+    (sets_dir / "custom_sets.json").write_text('{"version": 1, "sets": {}}', encoding="utf-8")
+
+    env = {"APPDATA": str(appdata)}
+    found = install.user_profile_dirs(env=env, home=home)
+    assert [p.resolve() for p in found] == [sets_dir.resolve()]
+
+    # По умолчанию с --yes пользовательские наборы сохраняются
+    rc_keep = install.uninstall(auto_yes=True, remove_sets=False, project_dir=proj, env=env, home=home)
+    assert rc_keep == 0
+    assert sets_dir.exists()
+    assert "--remove-sets" in capsys.readouterr().out
+
+    # В интерактивном режиме можно подтвердить удаление наборов (даже если .venv уже нет)
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "д")
+    rc_interactive = install.uninstall(auto_yes=False, remove_sets=False, project_dir=proj, env=env, home=home)
+    assert rc_interactive == 0
+    assert not sets_dir.exists()
+
+    # С флагом --remove-sets и --yes удаляется без вопросов
+    sets_dir.mkdir(parents=True)
+    (sets_dir / "custom_sets.json").write_text('{"version": 1, "sets": {}}', encoding="utf-8")
+    rc_flag = install.uninstall(auto_yes=True, remove_sets=True, project_dir=proj, env=env, home=home)
+    assert rc_flag == 0
+    assert not sets_dir.exists()
